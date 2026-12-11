@@ -184,6 +184,102 @@ defmodule PgFlow.Queries.Helpers do
 
   def format_uuid(uuid), do: uuid
 
+  @uuid_hyphen_positions [8, 13, 18, 23]
+
+  @doc """
+  Parses a UUID or UUID prefix into exact or inclusive B-tree range bounds.
+
+  Accepts canonical hyphenated prefixes (for example `"a1b2c3d4"` or
+  `"a1b2c3d4-e5"`) as well as compact hex prefixes without hyphens, case-insensitively.
+  Returns `{:exact, uuid}` for a complete 32-hex UUID, `{:range, min_uuid, max_uuid}`
+  for a partial prefix, or `:error` for blank or non-UUID-prefix input.
+  """
+  @spec uuid_prefix_bounds(term()) ::
+          {:exact, Ecto.UUID.t()} | {:range, Ecto.UUID.t(), Ecto.UUID.t()} | :error
+  def uuid_prefix_bounds(prefix) when is_binary(prefix) do
+    normalized = prefix |> String.trim() |> String.downcase()
+
+    with {:ok, hex} <- extract_uuid_prefix_hex(normalized) do
+      case byte_size(hex) do
+        32 ->
+          {:exact, format_hex_uuid(hex)}
+
+        len when len in 1..31 ->
+          min_uuid = hex |> String.pad_trailing(32, "0") |> format_hex_uuid()
+          max_uuid = hex |> String.pad_trailing(32, "f") |> format_hex_uuid()
+          {:range, min_uuid, max_uuid}
+      end
+    end
+  end
+
+  def uuid_prefix_bounds(_prefix), do: :error
+
+  defp extract_uuid_prefix_hex(""), do: :error
+
+  defp extract_uuid_prefix_hex(normalized) do
+    if String.contains?(normalized, "-") do
+      extract_hyphenated_hex(normalized)
+    else
+      extract_compact_hex(normalized)
+    end
+  end
+
+  defp extract_hyphenated_hex(str) when byte_size(str) > 36, do: :error
+
+  defp extract_hyphenated_hex(str) do
+    str
+    |> :binary.bin_to_list()
+    |> Enum.with_index()
+    |> Enum.reduce_while([], fn {byte, index}, acc ->
+      cond do
+        index in @uuid_hyphen_positions and byte == ?- ->
+          {:cont, acc}
+
+        index not in @uuid_hyphen_positions and hex_byte?(byte) ->
+          {:cont, [byte | acc]}
+
+        true ->
+          {:halt, :error}
+      end
+    end)
+    |> finalize_hex_acc()
+  end
+
+  defp extract_compact_hex(str) when byte_size(str) > 32, do: :error
+
+  defp extract_compact_hex(str) do
+    if str |> :binary.bin_to_list() |> Enum.all?(&hex_byte?/1) do
+      {:ok, str}
+    else
+      :error
+    end
+  end
+
+  defp finalize_hex_acc(:error), do: :error
+  defp finalize_hex_acc([]), do: :error
+  defp finalize_hex_acc(bytes), do: {:ok, bytes |> Enum.reverse() |> :binary.list_to_bin()}
+
+  defp hex_byte?(byte), do: byte in ?0..?9 or byte in ?a..?f
+
+  defp format_hex_uuid(
+         <<a::binary-size(8), b::binary-size(4), c::binary-size(4), d::binary-size(4),
+           e::binary-size(12)>>
+       ) do
+    "#{a}-#{b}-#{c}-#{d}-#{e}"
+  end
+
+  @doc """
+  Escapes PostgreSQL `LIKE`/`ILIKE` metacharacters (`\\`, `%`, `_`) so a search
+  term matches literally when paired with `ESCAPE '\\'`.
+  """
+  @spec escape_like(String.t()) :: String.t()
+  def escape_like(term) when is_binary(term) do
+    term
+    |> String.replace("\\", "\\\\")
+    |> String.replace("%", "\\%")
+    |> String.replace("_", "\\_")
+  end
+
   @doc """
   Returns a positive `:limit` option or the supplied positive default.
   """

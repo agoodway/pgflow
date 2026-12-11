@@ -1,7 +1,10 @@
 defmodule PgFlowDashboard.Live.RunsLive.IndexTest do
   use ExUnit.Case, async: true
 
-  alias LiveFilter.Filter
+  import Phoenix.LiveViewTest
+
+  alias LiveFilter.{Filter, Pagination}
+  alias PgFlow.RunSummary
   alias PgFlowDashboard.Live.RunsLive.Index
 
   @lower_bound ~U[2026-08-28 12:00:00.000000Z]
@@ -107,5 +110,60 @@ defmodule PgFlowDashboard.Live.RunsLive.IndexTest do
         assert Index.operational_filters([select_filter(:status, operator, "failed")]) == []
       end
     end
+  end
+
+  describe "render/1" do
+    test "shows each error preview only on its own run" do
+      failed = summary("billing_flow", "failed", "Card declined by gateway")
+      retrying = summary("webhook_flow", "started", "Upstream 503 retrying")
+      clean = summary("healthy_flow", "completed", nil)
+
+      html =
+        render_component(&Index.render/1,
+          base_path: "/pgflow",
+          time_zone: "UTC",
+          runs: [failed, retrying, clean],
+          pagination: Pagination.with_total(%Pagination{limit: 50, offset: 0}, 3),
+          search: "",
+          load_error: nil,
+          livefilter: %{id: "test-runs-filter", config: [], filters: [], context: %{}}
+        )
+
+      for run <- [failed, retrying] do
+        row = run_row(html, run)
+        assert row =~ ~s(title="#{run.error_message}")
+        assert row =~ ~r/>\s*#{Regex.escape(run.error_message)}\s*</
+      end
+
+      clean_row = run_row(html, clean)
+      assert clean_row =~ "healthy_flow"
+      refute clean_row =~ failed.error_message
+      refute clean_row =~ retrying.error_message
+    end
+  end
+
+  defp run_row(html, run) do
+    assert [_, row] = Regex.run(~r/<tr[^>]*id="run-#{run.run_id}"[^>]*>(.*?)<\/tr>/s, html)
+    row
+  end
+
+  defp summary(slug, status, message) do
+    RunSummary.new(%{
+      run_id: Ecto.UUID.generate(),
+      flow_slug: slug,
+      flow_type: "flow",
+      status: status,
+      input: %{},
+      output: nil,
+      started_at: @lower_bound,
+      completed_at: if(status == "completed", do: @upper_bound),
+      duration_ms: Decimal.new(120),
+      total_steps: 1,
+      completed_steps: if(status == "completed", do: 1, else: 0),
+      failed_steps: if(status == "failed", do: 1, else: 0),
+      skipped_steps: 0,
+      progress_percent: Decimal.new(if(status == "completed", do: 100, else: 0)),
+      error_message: message
+    })
   end
 end

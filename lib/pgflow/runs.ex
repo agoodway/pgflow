@@ -13,7 +13,7 @@ defmodule PgFlow.Runs do
   alias Ecto.Adapters.SQL
   alias PgFlow.Queries.{Flows, Helpers}
   alias PgFlow.{RunHistoryCell, RunSummary}
-  alias PgFlow.Schema.{Flow, Run, StepState, StepTask}
+  alias PgFlow.Schema.{Flow, Run, Step, StepState, StepTask}
   alias PgFlow.Type.JSON
 
   @default_limit 50
@@ -52,22 +52,42 @@ defmodule PgFlow.Runs do
   @doc """
   Lists run summaries in newest-first order.
 
-  Supported options are `:flow_slug`, `:status`, `:flow_type`, `:time_range`,
-  `:started_after`, `:started_before`, `:input_contains`, `:cursor`, and `:limit`.
-  Explicit `:started_after` and `:started_before` bounds are inclusive. No time
-  filter is applied unless a time option is supplied.
+  Supported options are:
 
-  `:flow_slug`, `:status`, and `:flow_type` accept a single value, a list of values
-  (an empty list matches nothing), or `{:not, value_or_list}` to exclude values
-  (an empty exclusion list excludes nothing).
+    * `:flow_slug` - exact slug, list of slugs, or `{:not, value_or_list}`
+    * `:status` - status atom/string, list, or `{:not, value_or_list}`
+    * `:flow_type` - type atom/string, list, or `{:not, value_or_list}`
+    * `:time_range` - named window (`:last_hour`, `:last_24h`, `:last_7d`, `:last_30d`)
+    * `:started_after` / `:started_before` - inclusive `DateTime` bounds
+    * `:input_contains` - JSONB containment (`@>`) against `run.input`
+    * `:run_id_prefix` - case-insensitive UUID or UUID hex prefix (uses `runs_pkey` range scan)
+    * `:error_contains` - case-insensitive literal substring match across step and task errors
+    * `:flow_slug_contains` - case-insensitive literal substring match on `flow_slug`
+    * `:step_slug_contains` - case-insensitive literal substring match on step slugs
+    * `:payload_contains` - case-insensitive literal substring match across run input/output
+      and step/task outputs. Requires `:started_after` or `:time_range`.
+    * `:search` - unified free-text search across UUID prefix, `flow_slug`, step slugs,
+      step/task error messages, and run input/output
+    * `:cursor` / `:limit` - keyset pagination
+    * `:offset` - number of matching runs to skip before loading summaries
+    * `:timeout` - repository query timeout in milliseconds
+
+  `:search` and `:error_contains` default to the 24 hours ending at `:started_before`
+  or now. Other filters have no implicit time window. Unbounded `:payload_contains`
+  returns `{:error, :missing_time_window}`. For `:flow_slug`,
+  `:status`, and `:flow_type`, an empty list matches nothing and an empty
+  exclusion list excludes nothing. Blank string values for text search options
+  are ignored.
   """
-  @spec list(module(), keyword()) :: {:ok, [RunSummary.t()]} | {:error, :invalid_id}
+  @spec list(module(), keyword()) ::
+          {:ok, [RunSummary.t()]} | {:error, :invalid_id | :missing_time_window}
   def list(repo, opts \\ []) do
-    with {:ok, cursor} <- Helpers.optional_uuid(Keyword.get(opts, :cursor)) do
+    with {:ok, cursor} <- Helpers.optional_uuid(Keyword.get(opts, :cursor)),
+         {:ok, opts} <- search_window(opts) do
       summaries =
         opts
         |> run_summary_query(cursor)
-        |> repo.all()
+        |> repo.all(Keyword.take(opts, [:timeout]))
         |> Enum.map(&RunSummary.new/1)
 
       {:ok, summaries}
@@ -80,16 +100,17 @@ defmodule PgFlow.Runs do
   Count ignores pagination options and accepts the same filter options as
   `list/2`.
   """
-  @spec count(module(), keyword()) :: {:ok, non_neg_integer()}
+  @spec count(module(), keyword()) :: {:ok, non_neg_integer()} | {:error, :missing_time_window}
   def count(repo, opts \\ []) do
-    count =
-      Run
-      |> join(:inner, [run], flow in Flow, on: flow.flow_slug == run.flow_slug)
-      |> apply_filters(opts)
-      |> select([run], count(run.run_id))
-      |> repo.one()
+    with {:ok, opts} <- search_window(opts) do
+      count =
+        from(run in Run, as: :run, join: flow in Flow, on: flow.flow_slug == run.flow_slug)
+        |> apply_filters(opts)
+        |> select([run], count(run.run_id))
+        |> repo.one(Keyword.take(opts, [:timeout]))
 
-    {:ok, count}
+      {:ok, count}
+    end
   end
 
   @doc """
@@ -496,12 +517,12 @@ defmodule PgFlow.Runs do
 
   defp run_summary_query(opts, cursor) do
     paginated_runs =
-      Run
-      |> join(:inner, [run], flow in Flow, on: flow.flow_slug == run.flow_slug)
+      from(run in Run, as: :run, join: flow in Flow, on: flow.flow_slug == run.flow_slug)
       |> apply_filters(opts)
       |> apply_cursor(cursor)
       |> order_by([run], desc: run.started_at, desc: run.run_id)
       |> limit(^Helpers.positive_limit(opts, @default_limit))
+      |> offset(^Keyword.get(opts, :offset, 0))
       |> select([run, flow], %{
         run_id: run.run_id,
         flow_slug: run.flow_slug,
@@ -525,9 +546,14 @@ defmodule PgFlow.Runs do
         }
       )
 
+    state_error = latest_state_error_query()
+    task_error = latest_task_error_query()
+
     from(run in subquery(paginated_runs),
       as: :run,
       left_lateral_join: progress in subquery(progress),
+      on: true,
+      left_lateral_join: state_error in subquery(state_error),
       on: true,
       order_by: [desc: run.started_at, desc: run.run_id],
       select: %{
@@ -563,9 +589,63 @@ defmodule PgFlow.Runs do
               progress.total_steps
             ),
             :decimal
-          )
+          ),
+        error_message: coalesce(state_error.error_message, subquery(task_error))
       }
     )
+  end
+
+  defp latest_state_error_query do
+    from(state in StepState,
+      where:
+        state.run_id == parent_as(:run).run_id and
+          not is_nil(state.error_message) and
+          (state.status == "failed" or state.skip_reason == "handler_failed"),
+      order_by: [
+        asc: fragment("CASE WHEN ? = 'failed' THEN 0 ELSE 1 END", state.status),
+        desc_nulls_last: state.failed_at,
+        desc_nulls_last: state.skipped_at,
+        asc: state.step_slug
+      ],
+      limit: 1,
+      select: %{error_message: state.error_message}
+    )
+  end
+
+  defp latest_task_error_query do
+    from(task in StepTask,
+      where:
+        parent_as(:run).status != "completed" and
+          task.run_id == parent_as(:run).run_id and
+          not is_nil(task.error_message) and
+          task.status != "completed",
+      order_by: [
+        asc: fragment("CASE WHEN ? = 'failed' THEN 0 ELSE 1 END", task.status),
+        desc_nulls_last: task.failed_at,
+        desc_nulls_last: task.started_at,
+        asc: task.step_slug,
+        asc: task.task_index
+      ],
+      limit: 1,
+      select: task.error_message
+    )
+  end
+
+  defp search_window(opts) do
+    cond do
+      opts[:started_after] || opts[:time_range] ->
+        {:ok, opts}
+
+      normalize_search_term(opts[:payload_contains]) ->
+        {:error, :missing_time_window}
+
+      normalize_search_term(opts[:search]) || normalize_search_term(opts[:error_contains]) ->
+        start = DateTime.add(opts[:started_before] || DateTime.utc_now(), -24, :hour)
+        {:ok, Keyword.put(opts, :started_after, start)}
+
+      true ->
+        {:ok, opts}
+    end
   end
 
   defp apply_filters(query, opts) do
@@ -579,6 +659,8 @@ defmodule PgFlow.Runs do
     |> filter_status(Keyword.get(opts, :status))
     |> filter_flow_type(Keyword.get(opts, :flow_type))
     |> filter_input(Keyword.get(opts, :input_contains))
+    |> filter_run_id_prefix(Keyword.get(opts, :run_id_prefix))
+    |> filter_text(opts)
   end
 
   defp filter_started_after(query, %DateTime{} = started_after, _time_range) do
@@ -653,6 +735,131 @@ defmodule PgFlow.Runs do
   defp filter_input(query, input_contains) do
     where(query, [run], fragment("? @> ?", run.input, type(^input_contains, JSON)))
   end
+
+  defp filter_run_id_prefix(query, prefix) do
+    case normalize_search_term(prefix) do
+      nil ->
+        query
+
+      term ->
+        case Helpers.uuid_prefix_bounds(term) do
+          {:exact, uuid} ->
+            where(query, [run], run.run_id == ^uuid)
+
+          {:range, min_uuid, max_uuid} ->
+            where(query, [run], run.run_id >= ^min_uuid and run.run_id <= ^max_uuid)
+
+          :error ->
+            where(query, false)
+        end
+    end
+  end
+
+  defp filter_text(query, opts) do
+    scope = select(query, [run], run.run_id)
+
+    query
+    |> filter_flow_slug_contains(like_pattern(opts[:flow_slug_contains]))
+    |> filter_matches(scope, like_pattern(opts[:step_slug_contains]), &step_matches/2)
+    |> filter_matches(scope, like_pattern(opts[:error_contains]), &error_matches/2)
+    |> filter_matches(scope, like_pattern(opts[:payload_contains]), &payload_matches/2)
+    |> filter_matches(scope, normalize_search_term(opts[:search]), &search_matches/2)
+  end
+
+  defp filter_matches(query, _scope, nil, _matches), do: query
+
+  defp filter_matches(query, scope, term, matches) do
+    ids = matches.(scope, term)
+    where(query, [run], run.run_id in subquery(ids))
+  end
+
+  defp filter_flow_slug_contains(query, nil), do: query
+
+  defp filter_flow_slug_contains(query, pattern) do
+    where(query, [_run, flow], ilike(flow.flow_slug, ^pattern))
+  end
+
+  defp step_matches(query, pattern) do
+    from([run] in query,
+      join: step in Step,
+      on: step.flow_slug == run.flow_slug,
+      join: state in StepState,
+      on: state.run_id == run.run_id and state.step_slug == step.step_slug,
+      where: ilike(step.step_slug, ^pattern)
+    )
+  end
+
+  defp search_matches(scope, term) do
+    pattern = like_pattern(term)
+    flows = filter_flow_slug_contains(scope, pattern)
+    steps = step_matches(scope, pattern)
+    errors = error_matches(scope, pattern)
+    payloads = run_payload_matches(scope, pattern)
+
+    scope
+    |> filter_run_id_prefix(term)
+    |> union_all(^flows)
+    |> union_all(^steps)
+    |> union_all(^errors)
+    |> union_all(^payloads)
+  end
+
+  defp error_matches(scope, pattern) do
+    states = error_matches(scope, StepState, pattern)
+    tasks = error_matches(scope, StepTask, pattern)
+    union_all(states, ^tasks)
+  end
+
+  defp error_matches(scope, schema, pattern) do
+    from([run] in scope,
+      join: item in ^schema,
+      on: item.run_id == run.run_id,
+      where: not is_nil(item.error_message) and ilike(item.error_message, ^pattern)
+    )
+  end
+
+  defp run_payload_matches(scope, pattern) do
+    where(
+      scope,
+      [run],
+      ilike(fragment("?::text", run.input), ^pattern) or
+        ilike(fragment("?::text", run.output), ^pattern)
+    )
+  end
+
+  defp payload_matches(scope, pattern) do
+    states = output_matches(scope, StepState, pattern)
+    tasks = output_matches(scope, StepTask, pattern)
+
+    scope
+    |> run_payload_matches(pattern)
+    |> union_all(^states)
+    |> union_all(^tasks)
+  end
+
+  defp output_matches(scope, schema, pattern) do
+    from([run] in scope,
+      join: item in ^schema,
+      on: item.run_id == run.run_id,
+      where: not is_nil(item.output) and ilike(fragment("?::text", item.output), ^pattern)
+    )
+  end
+
+  defp like_pattern(term) do
+    case normalize_search_term(term) do
+      nil -> nil
+      normalized -> "%#{Helpers.escape_like(normalized)}%"
+    end
+  end
+
+  defp normalize_search_term(term) when is_binary(term) do
+    case String.trim(term) do
+      "" -> nil
+      trimmed -> trimmed
+    end
+  end
+
+  defp normalize_search_term(_term), do: nil
 
   defp apply_cursor(query, nil), do: query
 

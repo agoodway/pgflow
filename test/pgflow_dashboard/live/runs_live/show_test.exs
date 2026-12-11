@@ -141,6 +141,31 @@ defmodule PgFlowDashboard.Live.RunsLive.ShowTest do
     refute html =~ "Tasks:"
   end
 
+  describe "run error banner" do
+    test "omits #run-error-banner when error_message is absent or nil" do
+      refute render_show() =~ ~s(id="run-error-banner")
+      refute render_show(run: Map.put(@run, :error_message, nil)) =~ ~s(id="run-error-banner")
+    end
+
+    for {status, message} <- [
+          {"failed", "Gateway 502 Bad Gateway"},
+          {"started", "Retrying after 429"}
+        ] do
+      test "announces the error in the banner for #{status} runs" do
+        run = Map.merge(@run, %{status: unquote(status), error_message: unquote(message)})
+        html = render_show(run: run)
+
+        assert [_, banner] =
+                 Regex.run(
+                   ~r/<div(?=[^>]*id="run-error-banner")[^>]*role="alert"[^>]*>(.*?)<\/div>/s,
+                   html
+                 )
+
+        assert banner =~ unquote(message)
+      end
+    end
+  end
+
   defp render_show(overrides \\ []) do
     assigns =
       Keyword.merge(
