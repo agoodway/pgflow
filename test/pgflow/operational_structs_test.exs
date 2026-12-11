@@ -17,30 +17,38 @@ defmodule PgFlow.OperationalStructsTest do
 
   describe "new/1" do
     test "constructs a run summary from a complete projection" do
-      summary =
-        RunSummary.new(%{
-          run_id: @run_id,
-          flow_slug: "welcome_flow",
-          flow_type: "flow",
-          status: "completed",
-          input: %{"email" => "user@example.com"},
-          output: ["sent", "tracked"],
-          started_at: @started_at,
-          completed_at: nil,
-          duration_ms: Decimal.new("2500.125"),
-          total_steps: 4,
-          completed_steps: 3,
-          failed_steps: 0,
-          skipped_steps: 1,
-          progress_percent: Decimal.new("100.00")
-        })
+      projection = %{
+        run_id: @run_id,
+        flow_slug: "welcome_flow",
+        flow_type: "flow",
+        status: "completed",
+        input: %{"email" => "user@example.com"},
+        output: ["sent", "tracked"],
+        started_at: @started_at,
+        completed_at: nil,
+        duration_ms: Decimal.new("2500.125"),
+        total_steps: 4,
+        completed_steps: 3,
+        failed_steps: 0,
+        skipped_steps: 1,
+        progress_percent: Decimal.new("100.00")
+      }
 
+      summary = RunSummary.new(projection)
       assert %RunSummary{} = summary
       assert summary.run_id == @run_id
       assert summary.output == ["sent", "tracked"]
       assert summary.completed_at == nil
       assert summary.duration_ms == Decimal.new("2500.125")
       assert summary.skipped_steps == 1
+      assert summary.error_message == nil
+
+      failed_summary =
+        projection
+        |> Map.put(:error_message, "upstream 502")
+        |> RunSummary.new()
+
+      assert failed_summary.error_message == "upstream 502"
     end
 
     test "constructs a worker summary from a complete projection" do

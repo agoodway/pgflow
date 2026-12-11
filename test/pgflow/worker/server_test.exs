@@ -682,11 +682,6 @@ defmodule PgFlow.Worker.ServerTest do
       :persistent_term.put(config_key, config)
 
       on_exit(fn ->
-        case Process.whereis(PgFlow.TaskSupervisor) do
-          ^task_supervisor -> Process.unregister(PgFlow.TaskSupervisor)
-          _other -> :ok
-        end
-
         if previous_config == missing_config do
           :persistent_term.erase(config_key)
         else
