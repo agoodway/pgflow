@@ -180,6 +180,9 @@ defmodule PgFlow.RunsTest do
       assert {:ok, [%RunSummary{run_id: ^third}]} =
                Runs.list(TestRepo, flow_slug: "cursor_runs", cursor: second, limit: 2)
 
+      assert {:ok, [%RunSummary{run_id: ^second}]} =
+               Runs.list(TestRepo, flow_slug: "cursor_runs", offset: 1, limit: 1)
+
       assert {:error, :invalid_id} = Runs.list(TestRepo, cursor: "bad-cursor")
     end
 
@@ -298,6 +301,333 @@ defmodule PgFlow.RunsTest do
                  flow_slug: "bounded_time",
                  started_before: DateTime.add(boundary, -1, :second)
                )
+    end
+
+    test "filters by run_id_prefix using exact and partial UUID prefixes" do
+      create_flow("prefix_search")
+      add_step("prefix_search", "work")
+      first_id = start_flow_run("prefix_search", %{"n" => 1})
+      second_id = start_flow_run("prefix_search", %{"n" => 2})
+
+      prefix_8 = String.slice(first_id, 0, 8)
+      prefix_hyphen = String.slice(first_id, 0, 11) |> String.upcase()
+
+      assert {:ok, [%RunSummary{run_id: ^first_id}]} =
+               Runs.list(TestRepo, flow_slug: "prefix_search", run_id_prefix: first_id)
+
+      assert {:ok, [%RunSummary{run_id: ^first_id}]} =
+               Runs.list(TestRepo, flow_slug: "prefix_search", run_id_prefix: prefix_8)
+
+      assert {:ok, 1} =
+               Runs.count(TestRepo, flow_slug: "prefix_search", run_id_prefix: prefix_hyphen)
+
+      assert {:ok, []} =
+               Runs.list(TestRepo, flow_slug: "prefix_search", run_id_prefix: "not-hex")
+
+      assert {:ok, 0} =
+               Runs.count(TestRepo, flow_slug: "prefix_search", run_id_prefix: "not-hex")
+
+      assert {:ok, runs} =
+               Runs.list(TestRepo, flow_slug: "prefix_search", run_id_prefix: "   ")
+
+      assert runs |> Enum.map(& &1.run_id) |> Enum.sort() == Enum.sort([first_id, second_id])
+    end
+
+    test "filters by error_contains across step_states and step_tasks without duplicating runs" do
+      create_flow("error_search")
+      add_step("error_search", "fanout", type: "map")
+
+      state_err_run = start_flow_run("error_search", ["a", "b"])
+      task_err_run = start_flow_run("error_search", ["a", "b"])
+      other_run = start_flow_run("error_search", ["a"])
+
+      TestRepo.query!(
+        """
+        UPDATE pgflow.step_states
+        SET status = 'failed', failed_at = now(),
+            error_message = 'Upstream 100% quota_exceeded on node\\1'
+        WHERE run_id = $1 AND step_slug = 'fanout'
+        """,
+        [Ecto.UUID.dump!(state_err_run)]
+      )
+
+      TestRepo.query!(
+        """
+        UPDATE pgflow.step_tasks
+        SET error_message = 'Transient socket_timeout while dialing'
+        WHERE run_id = $1 AND step_slug = 'fanout'
+        """,
+        [Ecto.UUID.dump!(task_err_run)]
+      )
+
+      TestRepo.update_all(from(t in StepTask, where: t.run_id == ^other_run),
+        set: [error_message: "Transient socketXtimeout while dialing"]
+      )
+
+      scope = [flow_slug: "error_search"]
+
+      assert {:ok, [%RunSummary{run_id: ^state_err_run}]} =
+               Runs.list(TestRepo, scope ++ [error_contains: "100% QUOTA_EXCEEDED"])
+
+      assert {:ok, [%RunSummary{run_id: ^state_err_run}]} =
+               Runs.list(TestRepo, scope ++ [error_contains: "node\\1"])
+
+      assert {:ok, []} =
+               Runs.list(TestRepo, scope ++ [error_contains: "quotaXexceeded"])
+
+      assert {:ok, [%RunSummary{run_id: ^task_err_run}]} =
+               Runs.list(TestRepo, scope ++ [error_contains: "socket_timeout"])
+
+      assert {:ok, 1} =
+               Runs.count(TestRepo, scope ++ [error_contains: "socket_timeout"])
+
+      assert {:ok, 3} = Runs.count(TestRepo, scope ++ [error_contains: "  "])
+    end
+
+    test "filters by flow_slug_contains, step_slug_contains, and payload_contains across run, state, and task JSON" do
+      create_flow("billing_invoice_sync")
+      add_step("billing_invoice_sync", "fetch_ledger")
+      add_step("billing_invoice_sync", "fanout_items", deps: ["fetch_ledger"], type: "map")
+
+      create_flow("other_pipeline")
+      add_step("other_pipeline", "noop")
+
+      input_run = start_flow_run("billing_invoice_sync", %{"customer" => "northwind_co"})
+      output_run = start_flow_run("billing_invoice_sync", %{})
+      state_output_run = start_flow_run("billing_invoice_sync", %{})
+      task_output_run = start_flow_run("other_pipeline", %{})
+
+      TestRepo.query!(
+        """
+        UPDATE pgflow.runs
+        SET status = 'completed', remaining_steps = 0, completed_at = started_at,
+            output = '{"receipt_code":"RCPT-9981"}'::jsonb
+        WHERE run_id = $1
+        """,
+        [Ecto.UUID.dump!(output_run)]
+      )
+
+      TestRepo.query!(
+        """
+        UPDATE pgflow.step_states
+        SET status = 'completed', remaining_tasks = 0, started_at = created_at,
+            completed_at = created_at, output = '{"ledger_ref":"LEDGER-4410"}'::jsonb
+        WHERE run_id = $1 AND step_slug = 'fetch_ledger'
+        """,
+        [Ecto.UUID.dump!(state_output_run)]
+      )
+
+      TestRepo.query!(
+        """
+        UPDATE pgflow.step_tasks
+        SET status = 'completed', started_at = queued_at, completed_at = queued_at,
+            output = '{"task_marker":"TASK-OUT-773"}'::jsonb
+        WHERE run_id = $1 AND step_slug = 'noop' AND task_index = 0
+        """,
+        [Ecto.UUID.dump!(task_output_run)]
+      )
+
+      for term <- ["LEDGER-4410", "TASK-OUT-773"] do
+        assert {:ok, []} = Runs.list(TestRepo, search: term)
+        assert {:ok, 0} = Runs.count(TestRepo, search: term)
+      end
+
+      scope = [flow_slug: ["billing_invoice_sync", "other_pipeline"], time_range: :last_hour]
+
+      assert {:ok, 3} =
+               Runs.count(TestRepo, scope ++ [flow_slug_contains: "invoice_sync"])
+
+      assert {:ok, 0} =
+               Runs.count(TestRepo, scope ++ [flow_slug_contains: "invoiceXsync"])
+
+      assert {:ok, 3} =
+               Runs.count(TestRepo, scope ++ [step_slug_contains: "fetch_ledger"])
+
+      assert {:ok, 3} = Runs.count(TestRepo, scope ++ [step_slug_contains: "_"])
+      assert {:ok, 3} = Runs.count(TestRepo, scope ++ [search: "billing_invoice_sync"])
+
+      assert {:ok, [%RunSummary{run_id: ^input_run}]} =
+               Runs.list(TestRepo, scope ++ [payload_contains: "NORTHWIND_CO"])
+
+      assert {:ok, [%RunSummary{run_id: ^output_run}]} =
+               Runs.list(TestRepo, scope ++ [payload_contains: "RCPT-9981"])
+
+      assert {:ok, [%RunSummary{run_id: ^state_output_run}]} =
+               Runs.list(TestRepo, scope ++ [payload_contains: "LEDGER-4410"])
+
+      assert {:ok, [%RunSummary{run_id: ^task_output_run}]} =
+               Runs.list(TestRepo, scope ++ [payload_contains: "TASK-OUT-773"])
+
+      assert {:ok, 1} =
+               Runs.count(TestRepo, scope ++ [payload_contains: "TASK-OUT-773"])
+    end
+
+    test "deep payload search requires an explicit lower time bound" do
+      assert {:error, :missing_time_window} = Runs.list(TestRepo, payload_contains: "token")
+
+      assert {:error, :missing_time_window} =
+               Runs.count(TestRepo, payload_contains: "token", started_before: DateTime.utc_now())
+
+      assert {:ok, 0} = Runs.count(TestRepo, payload_contains: "   ")
+    end
+
+    test "text searches default to the last day but support explicit historical windows" do
+      create_flow("past_search")
+      add_step("past_search", "work")
+      id = start_flow_run("past_search", %{})
+
+      TestRepo.update_all(from(r in Run, where: r.run_id == ^id),
+        set: [started_at: ~U[2020-01-15 12:00:00.000000Z]]
+      )
+
+      TestRepo.update_all(from(t in StepTask, where: t.run_id == ^id),
+        set: [error_message: "old issue"]
+      )
+
+      for filter <- [[search: "old issue"], [error_contains: "old issue"]] do
+        assert {:ok, []} = Runs.list(TestRepo, filter)
+        assert {:ok, 0} = Runs.count(TestRepo, filter)
+
+        assert {:ok, [%{run_id: ^id}]} =
+                 Runs.list(TestRepo, filter ++ [started_after: ~U[2020-01-15 00:00:00Z]])
+      end
+
+      assert {:ok, 1} = Runs.count(TestRepo, run_id_prefix: id)
+    end
+
+    test "unified search matches run IDs, run JSON, slugs and errors" do
+      create_flow("unified_alpha_flow")
+      add_step("unified_alpha_flow", "charge_card")
+      create_flow("unified_beta_flow")
+      add_step("unified_beta_flow", "emit_webhook")
+
+      domain_uuid = "b51f70bb-281a-48e7-b926-db44827ac264"
+      uuid_run = start_flow_run("unified_alpha_flow", %{})
+      input_run = start_flow_run("unified_alpha_flow", %{"account_id" => domain_uuid})
+      error_run = start_flow_run("unified_alpha_flow", %{})
+      task_run = start_flow_run("unified_beta_flow", %{})
+
+      TestRepo.update_all(from(r in Run, where: r.run_id == ^uuid_run),
+        set: [
+          status: "completed",
+          remaining_steps: 0,
+          completed_at: DateTime.utc_now(),
+          output: %{"code" => "RCPT-9981"}
+        ]
+      )
+
+      TestRepo.update_all(from(s in StepState, where: s.run_id == ^error_run),
+        set: [error_message: "deadbeef detected on 50% shard"]
+      )
+
+      TestRepo.update_all(from(t in StepTask, where: t.run_id == ^task_run),
+        set: [error_message: "task-only 503"]
+      )
+
+      for {term, id} <- [
+            {uuid_run, uuid_run},
+            {String.slice(uuid_run, 0, 8), uuid_run},
+            {domain_uuid, input_run},
+            {"RCPT-9981", uuid_run},
+            {"deadbeef", error_run},
+            {"50% shard", error_run},
+            {"emit_webhook", task_run},
+            {"beta_flow", task_run},
+            {"task-only 503", task_run}
+          ] do
+        assert {:ok, [%RunSummary{run_id: ^id}]} = Runs.list(TestRepo, search: term)
+        assert {:ok, 1} = Runs.count(TestRepo, search: term)
+      end
+
+      assert {:ok, 1} = Runs.count(TestRepo, search: "webhook", flow_slug: "unified_beta_flow")
+      assert {:ok, 0} = Runs.count(TestRepo, search: "webhook", flow_slug: "unified_alpha_flow")
+      assert {:ok, 4} = Runs.count(TestRepo, search: "   ")
+    end
+
+    test "primary errors prefer states, then failed tasks over retries, with newest non-null times first" do
+      for {id, message} <- PgFlow.RunErrorFixtures.runs_with_errors() do
+        assert {:ok, [%RunSummary{error_message: ^message}]} =
+                 Runs.list(TestRepo, run_id_prefix: id)
+      end
+    end
+
+    test "projects primary error_message on RunSummary without leaking condition skips or succeeded retries" do
+      create_flow("summary_errors")
+      add_step("summary_errors", "first")
+      add_step("summary_errors", "second")
+
+      failed_run = start_flow_run("summary_errors", %{})
+      retrying_run = start_flow_run("summary_errors", %{})
+      retried_ok_run = start_flow_run("summary_errors", %{})
+      skipped_cond_run = start_flow_run("summary_errors", %{})
+      skipped_handler_run = start_flow_run("summary_errors", %{})
+
+      TestRepo.query!(
+        """
+        UPDATE pgflow.step_states
+        SET status = 'skipped', skip_reason = 'handler_failed', skipped_at = now(),
+            remaining_tasks = NULL, error_message = 'earlier skipped error'
+        WHERE run_id = $1 AND step_slug = 'first'
+        """,
+        [Ecto.UUID.dump!(failed_run)]
+      )
+
+      TestRepo.query!(
+        """
+        UPDATE pgflow.step_states
+        SET status = 'failed', failed_at = now(), error_message = 'fatal step failure'
+        WHERE run_id = $1 AND step_slug = 'second'
+        """,
+        [Ecto.UUID.dump!(failed_run)]
+      )
+
+      TestRepo.query!(
+        """
+        UPDATE pgflow.step_tasks
+        SET status = 'queued', error_message = 'retry attempt 1 timed out'
+        WHERE run_id = $1 AND step_slug = 'first' AND task_index = 0
+        """,
+        [Ecto.UUID.dump!(retrying_run)]
+      )
+
+      TestRepo.query!(
+        """
+        UPDATE pgflow.step_tasks
+        SET status = 'completed', completed_at = queued_at,
+            error_message = 'stale retry error'
+        WHERE run_id = $1 AND step_slug = 'first' AND task_index = 0
+        """,
+        [Ecto.UUID.dump!(retried_ok_run)]
+      )
+
+      TestRepo.query!(
+        """
+        UPDATE pgflow.step_states
+        SET status = 'skipped', skip_reason = 'condition_unmet', skipped_at = now(),
+            remaining_tasks = NULL, error_message = 'Condition not met'
+        WHERE run_id = $1 AND step_slug = 'first'
+        """,
+        [Ecto.UUID.dump!(skipped_cond_run)]
+      )
+
+      TestRepo.query!(
+        """
+        UPDATE pgflow.step_states
+        SET status = 'skipped', skip_reason = 'handler_failed', skipped_at = now(),
+            remaining_tasks = NULL, error_message = 'optional step crashed'
+        WHERE run_id = $1 AND step_slug = 'first'
+        """,
+        [Ecto.UUID.dump!(skipped_handler_run)]
+      )
+
+      {:ok, summaries} = Runs.list(TestRepo, flow_slug: "summary_errors")
+      by_id = Map.new(summaries, &{&1.run_id, &1.error_message})
+
+      assert by_id[failed_run] == "fatal step failure"
+      assert by_id[retrying_run] == "retry attempt 1 timed out"
+      assert Map.fetch!(by_id, retried_ok_run) == nil
+      assert Map.fetch!(by_id, skipped_cond_run) == nil
+      assert by_id[skipped_handler_run] == "optional step crashed"
     end
   end
 

@@ -37,4 +37,57 @@ defmodule PgFlow.Queries.HelpersTest do
       assert {:error, :invalid_flow_slug} = Helpers.cast_flow_slug(false)
     end
   end
+
+  describe "uuid_prefix_bounds/1" do
+    test "parses exact canonical and compact UUIDs case-insensitively" do
+      uuid = "0198f38e-c50b-73ce-91be-734b712ae391"
+
+      assert {:exact, ^uuid} = Helpers.uuid_prefix_bounds(uuid)
+      assert {:exact, ^uuid} = Helpers.uuid_prefix_bounds("  #{String.upcase(uuid)}  ")
+      assert {:exact, ^uuid} = Helpers.uuid_prefix_bounds(String.replace(uuid, "-", ""))
+    end
+
+    test "expands hyphenated and compact hex prefixes into inclusive UUID bounds" do
+      assert {:range, "a1b2c3d4-0000-0000-0000-000000000000",
+              "a1b2c3d4-ffff-ffff-ffff-ffffffffffff"} =
+               Helpers.uuid_prefix_bounds("A1B2C3D4")
+
+      assert {:range, "a1b2c3d4-0000-0000-0000-000000000000",
+              "a1b2c3d4-ffff-ffff-ffff-ffffffffffff"} =
+               Helpers.uuid_prefix_bounds("a1b2c3d4-")
+
+      assert {:range, "a1b2c3d4-e5f6-0000-0000-000000000000",
+              "a1b2c3d4-e5f6-ffff-ffff-ffffffffffff"} =
+               Helpers.uuid_prefix_bounds("a1b2c3d4-e5f6")
+
+      assert {:range, "a1b2c3d4-e500-0000-0000-000000000000",
+              "a1b2c3d4-e5ff-ffff-ffff-ffffffffffff"} =
+               Helpers.uuid_prefix_bounds("a1b2c3d4e5")
+    end
+
+    test "rejects blank, non-hex, overlong, misplaced-hyphen, and non-binary inputs" do
+      for invalid <- [
+            nil,
+            123,
+            "",
+            "   ",
+            "-",
+            "zzzz",
+            "a1b2-c3",
+            "dead-beef",
+            String.duplicate("a", 33),
+            "0198f38e-c50b-73ce-91be-734b712ae3910"
+          ] do
+        assert :error = Helpers.uuid_prefix_bounds(invalid),
+               "expected :error for #{inspect(invalid)}"
+      end
+    end
+  end
+
+  describe "escape_like/1" do
+    test "escapes backslash, percent, and underscore metacharacters" do
+      assert Helpers.escape_like("100% of my_flow\\step") == "100\\% of my\\_flow\\\\step"
+      assert Helpers.escape_like("plain text") == "plain text"
+    end
+  end
 end

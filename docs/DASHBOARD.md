@@ -178,10 +178,28 @@ Scheduled recurring jobs showing cron expression, human-readable schedule, next 
 Schedule details and run history for a cron.
 
 ### Runs (`/pgflow/runs`)
-Filterable list of all workflow and job runs with status, progress, and duration.
+The runs list shows status, progress, duration, and error previews. Search
+matches run IDs and prefixes, flow and step names, step and task errors, and
+run input and output. The **Started** filter defaults to Today. Change it to
+search older runs.
+
+While a search is active, automatic updates pause. Press Enter to refresh
+the results or clear the search to resume live updates. If a query times out,
+narrow the date range. The dashboard uses `:query_timeout` for both the count
+and the page of results (default: 10 seconds per query).
+
+To search inside step and task outputs, use `PgFlow.Runs.list/2` or
+`PgFlow.Runs.count/2` with `:payload_contains` and an explicit time window:
+
+```elixir
+PgFlow.Runs.list(MyApp.Repo, payload_contains: "receipt-42", time_range: :last_hour)
+```
+
+This reads JSON as text, so keep the window small. Without `:time_range` or
+`:started_after`, the call returns `{:error, :missing_time_window}`.
 
 ### Run Detail (`/pgflow/runs/:id`)
-Interactive SVG dependency graph, step execution timeline, and input/output data inspection.
+Interactive SVG dependency graph, run-level error banner, step execution timeline, and input/output data inspection.
 
 ### Workers (`/pgflow/workers`)
 Worker processes with health status (healthy, stale, dead) and active task counts.
@@ -207,12 +225,31 @@ Press `?` to see all shortcuts.
 
 ## Performance Indexes
 
-For high-traffic dashboards:
+After installing the core schema, use the same commands to install or upgrade
+the optional indexes for the dashboard and `PgFlow.Runs`:
 
 ```bash
 mix pgflow_dashboard.gen.indexes
 mix ecto.migrate
 ```
+
+`PgFlowDashboard.IndexMigration` uses EctoEvolver to track its own version on
+`pgflow.dashboard_indexes_version`. V01 covers the original dashboard indexes.
+V02 adds indexes for active task errors and substring searches on step and task
+errors. Workers don't require these indexes, and the migration doesn't install
+the historical dashboard views.
+
+Keep earlier generated migrations in the same directory with their original
+filenames. The generator pins the target and rollback versions in a new Ecto
+wrapper. It recognizes `*_add_pgflow_dashboard_indexes.exs` as V01, so upgrading
+reuses existing indexes by name and rolling back V02 keeps the V01 indexes.
+
+Run the wrapper separately from `mix pgflow.setup`'s transactional migration.
+It builds and drops indexes concurrently with the migration lock disabled, so
+run only one migrator at a time. V02 installs `pg_trgm` if needed. If your
+migration role cannot install extensions, have a database administrator install
+`pg_trgm` first in a schema on the migration role's search path. Rolling back
+leaves the extension installed.
 
 ## Troubleshooting
 
