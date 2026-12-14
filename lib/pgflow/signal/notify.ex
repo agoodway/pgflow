@@ -31,6 +31,10 @@ defmodule PgFlow.Signal.Notify do
   @registration_retry_base_ms 1_000
   @registration_retry_max_ms 30_000
   @default_throttle_reconcile_interval_ms 30_000
+  @target_keys [:hostname, :port, :database, :username, :password]
+  @transport_keys [:ssl, :ssl_opts, :socket_options, :socket_dir, :socket, :parameters]
+  @repo_connection_keys @target_keys ++ @transport_keys
+  @dropped_connection_keys [:pool, :pool_size, :prepare]
 
   @type worker_entry :: %{
           worker_pid: pid(),
@@ -55,6 +59,10 @@ defmodule PgFlow.Signal.Notify do
   ## Options
 
     * `:repo` - (required) The Ecto repository module
+    * `:notify_url` - (optional) Direct (unpooled) PostgreSQL URL for the
+      `Postgrex.Notifications` (`LISTEN`) connection when `:repo` connects
+      through a transaction-mode pooler (such as PgBouncer or Neon's `-pooler`
+      endpoint). When `nil` or `""`, connects using `:repo`'s configuration.
     * `:notify_throttle_ms` - (optional) Throttle interval for pgmq notifications (default: 250)
     * `:throttle_reconcile_interval_ms` - (optional) Milliseconds between
       checks that restore missing `pgmq.notify_insert_throttle` rows
@@ -63,6 +71,14 @@ defmodule PgFlow.Signal.Notify do
   @spec start_link(keyword()) :: GenServer.on_start()
   def start_link(opts) do
     GenServer.start_link(__MODULE__, opts, name: __MODULE__)
+  end
+
+  @doc false
+  @spec connection_opts(module(), String.t() | nil) :: keyword()
+  def connection_opts(repo, notify_url \\ nil) do
+    repo
+    |> repo_to_connection_opts(notify_url)
+    |> Keyword.put(:auto_reconnect, true)
   end
 
   @doc """
@@ -101,6 +117,7 @@ defmodule PgFlow.Signal.Notify do
   @impl GenServer
   def init(opts) do
     repo = Keyword.fetch!(opts, :repo)
+    notify_url = Keyword.get(opts, :notify_url)
     throttle_ms = Keyword.get(opts, :notify_throttle_ms, Pgmq.default_throttle_ms())
 
     reconcile_ms =
@@ -109,10 +126,7 @@ defmodule PgFlow.Signal.Notify do
     verify_pgmq_version!(repo)
 
     # Start the Postgrex.Notifications connection
-    conn_opts =
-      repo
-      |> repo_to_connection_opts()
-      |> Keyword.put(:auto_reconnect, true)
+    conn_opts = connection_opts(repo, notify_url)
 
     case Postgrex.Notifications.start_link(conn_opts) do
       {:ok, conn} ->
@@ -385,35 +399,50 @@ defmodule PgFlow.Signal.Notify do
     end
   end
 
-  defp repo_to_connection_opts(repo) do
+  defp repo_to_connection_opts(repo, notify_url) do
     config = repo.config()
 
     # Parse URL if present (common in production configs)
-    url_opts =
-      case Keyword.get(config, :url) do
-        url when is_binary(url) -> Ecto.Repo.Supervisor.parse_url(url)
-        _ -> []
+    repo_url_opts = parse_optional_url(Keyword.get(config, :url))
+    direct_opts = Keyword.take(config, @repo_connection_keys)
+
+    # Direct repo config takes precedence over repo :url
+    base_opts = Keyword.merge(repo_url_opts, direct_opts)
+
+    opts =
+      case notify_url do
+        url when is_binary(url) and url != "" ->
+          notify_opts = parse_optional_url(url)
+
+          base_opts
+          |> Keyword.take(@transport_keys)
+          |> merge_notify_url_opts(notify_opts)
+
+        _ ->
+          base_opts
       end
 
-    direct_opts =
-      Keyword.take(config, [
-        :hostname,
-        :port,
-        :database,
-        :username,
-        :password,
-        :ssl,
-        :ssl_opts,
-        :socket_dir,
-        :socket,
-        :parameters
-      ])
+    # Drop pool/repo-only opts — Postgrex.Notifications uses a single connection
+    Keyword.drop(opts, @dropped_connection_keys)
+  end
 
-    # Direct config takes precedence over URL-parsed values
-    # Drop pool opts — Postgrex.Notifications uses a single connection
-    url_opts
-    |> Keyword.merge(direct_opts)
-    |> Keyword.drop([:pool, :pool_size])
+  defp parse_optional_url(url) when is_binary(url) and url != "",
+    do: Ecto.Repo.Supervisor.parse_url(url)
+
+  defp parse_optional_url(_), do: []
+
+  # Mirror Ecto.Repo.Supervisor: keep keyword-list :ssl options from repo config
+  # when the URL only specifies ssl=true, while still allowing ssl=false or
+  # other URL parameters to override.
+  defp merge_notify_url_opts(transport_opts, notify_opts) do
+    notify_opts =
+      if is_list(transport_opts[:ssl]) and notify_opts[:ssl] == true do
+        Keyword.delete(notify_opts, :ssl)
+      else
+        notify_opts
+      end
+
+    Keyword.merge(transport_opts, notify_opts)
   end
 
   defp verify_pgmq_version!(repo) do

@@ -62,11 +62,12 @@ defmodule PgFlow.Supervisor do
 
     signal_strategy = Keyword.get(config, :signal_strategy, :polling)
     notify_throttle_ms = Keyword.get(config, :notify_throttle_ms, Pgmq.default_throttle_ms())
+    notify_url = Keyword.get(config, :notify_url)
 
     children =
       List.flatten([
         {Task.Supervisor, name: @task_supervisor},
-        notify_child(signal_strategy, repo, notify_throttle_ms),
+        notify_child(signal_strategy, repo, notify_throttle_ms, notify_url),
         {WorkerSupervisor, config},
         {StalledTaskRecovery, config},
         {FlowStarter,
@@ -90,8 +91,18 @@ defmodule PgFlow.Supervisor do
 
   # Private Functions
 
-  defp notify_child(:notify, repo, throttle_ms),
-    do: [{Signal.Notify, [repo: repo, notify_throttle_ms: throttle_ms]}]
+  defp notify_child(:notify, repo, throttle_ms, notify_url) do
+    opts =
+      [repo: repo, notify_throttle_ms: throttle_ms]
+      |> maybe_put_notify_url(notify_url)
 
-  defp notify_child(_strategy, _repo, _throttle_ms), do: []
+    [{Signal.Notify, opts}]
+  end
+
+  defp notify_child(_strategy, _repo, _throttle_ms, _notify_url), do: []
+
+  defp maybe_put_notify_url(opts, url) when is_binary(url) and url != "",
+    do: Keyword.put(opts, :notify_url, url)
+
+  defp maybe_put_notify_url(opts, _url), do: opts
 end

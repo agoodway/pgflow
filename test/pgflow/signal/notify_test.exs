@@ -207,6 +207,37 @@ defmodule PgFlow.Signal.NotifyTest do
         :ok
       end
     end
+
+    @tag :pgmq_notify
+    test "connects and dispatches :poll_now when :notify_url is provided" do
+      if pgmq_notify_available?() do
+        TestRepo.query!("SELECT pgmq.create($1::text)", ["notify_url_test_flow"])
+
+        cfg = TestRepo.config()
+
+        direct_url =
+          "postgres://#{cfg[:username]}:#{cfg[:password]}@#{cfg[:hostname]}:#{cfg[:port]}/#{cfg[:database]}"
+
+        {:ok, pid} =
+          Notify.start_link(repo: TestRepo, notify_url: direct_url, notify_throttle_ms: 0)
+
+        TestRepo.query!("SELECT pgmq.enable_notify_insert($1::text, $2::integer)", [
+          "notify_url_test_flow",
+          0
+        ])
+
+        :ok = Notify.register_worker(pid, "notify_url_test_flow", self())
+
+        TestRepo.query!("SELECT pgmq.send($1::text, $2::jsonb)", ["notify_url_test_flow", "{}"])
+
+        assert_receive :poll_now, 5_000
+
+        GenServer.stop(pid)
+      else
+        IO.puts("Skipping: pgmq >= 1.8.0 with enable_notify_insert required")
+        :ok
+      end
+    end
   end
 
   describe "worker lifecycle" do

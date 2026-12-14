@@ -185,7 +185,7 @@ Worker              Signal.Notify          PostgreSQL
 
 **pgmq 1.8.0+ features:**
 - `pgmq.enable_notify_insert(queue_name, throttle_ms)` registers the queue's row in the UNLOGGED `pgmq.notify_insert_throttle` table and an `AFTER INSERT` constraint trigger on `pgmq.q_<queue>`. pgmq declares the trigger `DEFERRABLE` with no `INITIALLY` clause, so Postgres makes it `INITIALLY IMMEDIATE`: it runs at each insert.
-- Single `Postgrex.Notifications` connection shared across all queues with auto-reconnect
+- Single `Postgrex.Notifications` connection shared across all queues with auto-reconnect. When `:repo` connects through a transaction-mode pooler (such as PgBouncer or Neon's `-pooler` endpoint), set `:notify_url` to a direct (unpooled) PostgreSQL URL; `Signal.Notify` overrides the repo's connection target from `:notify_url` while keeping the repo's TLS and socket settings (`:ssl`, `:ssl_opts`, `:socket_options`, `:socket_dir`, `:socket`, `:parameters`) and dropping pool/repo-only options (`:pool`, `:pool_size`, `:prepare`).
 
 **Trigger deferred to commit:**
 
@@ -313,6 +313,7 @@ The TypeScript implementation runs long-lived Edge Worker loops; upstream waits 
   notify_throttle_ms: 250,          # min ms between NOTIFYs per queue (0 = every commit)
   notify_trigger: :deferred,        # :deferred (runs at commit) or :pgmq_default (pgmq's immediate trigger)
   notify_lock_timeout_ms: 2_000,    # max wait for the queue table lock when installing the trigger
+  notify_url: nil,                  # direct Postgres URL for LISTEN when repo uses a transaction pooler
   min_poll_interval: 1_000,         # ms (polling strategy)
   max_poll_interval: 5_000,         # ms (polling strategy)
   notify_fallback_interval: 30_000, # ms (safety net for notify)

@@ -173,10 +173,13 @@ config :my_app, MyApp.PgFlow,
   jobs: [MyApp.Jobs.SendEmail],
   heartbeat_interval: 10_000,           # refresh persisted worker health (maximum: 20s)
   signal_strategy: :notify,             # use LISTEN/NOTIFY for low-latency (requires pgmq 1.8+)
+  # notify_url: System.get_env("DATABASE_DIRECT_URL"), # direct URL when Repo uses a pooler (PgBouncer / Neon -pooler)
   worker_options: %{
     MyApp.Flows.Import => [max_concurrency: 4, batch_size: 2]
   }
 ```
+
+If `:repo` connects through a transaction-mode pooler (such as PgBouncer or Neon's `-pooler` endpoint), PostgreSQL `LISTEN` cannot run over the pooled connection. Set `:notify_url` to your direct (unpooled) PostgreSQL URL so `PgFlow.Signal.Notify` keeps `signal_strategy: :notify` active on a dedicated direct connection while inheriting the repo's TLS and socket settings.
 
 Per-worker `max_concurrency` and `batch_size` override the global defaults for specific flows or jobs. Keys must appear in `:flows` or `:jobs`; an entry applies to that module's worker whether `PgFlow.FlowStarter` or `PgFlow.start_worker/2` starts it. `PgFlow.start_worker/2` accepts the same options and takes precedence over `worker_options`; a module started only at runtime (not listed in `:flows` or `:jobs`) takes its overrides from that call.
 
