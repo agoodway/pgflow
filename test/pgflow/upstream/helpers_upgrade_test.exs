@@ -16,7 +16,7 @@ defmodule PgFlow.Upstream.HelpersUpgradeTest do
       install_latest!()
 
       assert core_version() == 3
-      assert helpers_version() == 7
+      assert helpers_version() == 8
       assert latest_catalog_contract!()
     end)
   end
@@ -80,6 +80,7 @@ defmodule PgFlow.Upstream.HelpersUpgradeTest do
         migrate!(:helpers_v06)
         migrate!(:core_v03)
         migrate!(:helpers_v07)
+        migrate!(:helpers_v08)
         catalog_snapshot!()
       end)
 

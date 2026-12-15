@@ -12,39 +12,13 @@ defmodule PgFlow.Definitions do
 
   import Ecto.Query
 
-  alias Crontab.CronExpression
   alias Crontab.CronExpression.Parser, as: CronParser
-  alias Crontab.Scheduler, as: CronScheduler
-  alias Ecto.Adapters.SQL
+  alias PgFlow.Cron.{Backend, Expression}
   alias PgFlow.{CronSummary, DefinitionSummary}
   alias PgFlow.Queries.{Flows, Helpers}
-  alias PgFlow.Schema.{Dep, Flow, Run, Step}
+  alias PgFlow.Schema.{CronSchedule, Dep, Flow, Run, Step}
 
   @default_limit 50
-
-  @exact_cron_sql """
-  SELECT flow.flow_slug, COALESCE(flow.flow_type, 'flow'), job.schedule,
-         COALESCE(job.active, true), flow.opt_max_attempts,
-         flow.opt_base_delay, flow.opt_timeout
-  FROM pgflow.flows AS flow
-  INNER JOIN cron.job AS job ON job.jobname = 'pgflow:' || flow.flow_slug
-  WHERE ($1::text IS NULL OR flow.flow_slug = $1)
-  ORDER BY flow.flow_slug
-  LIMIT $2
-  """
-
-  @after_cron_sql """
-  SELECT flow.flow_slug, COALESCE(flow.flow_type, 'flow'), job.schedule,
-         COALESCE(job.active, true), flow.opt_max_attempts,
-         flow.opt_base_delay, flow.opt_timeout
-  FROM pgflow.flows AS flow
-  INNER JOIN cron.job AS job ON job.jobname = 'pgflow:' || flow.flow_slug
-  WHERE ($1::text IS NULL OR flow.flow_slug > $1)
-  ORDER BY flow.flow_slug
-  LIMIT $2
-  """
-
-  @cron_timezone_sql "SELECT current_setting('cron.timezone', true)"
 
   @doc """
   Gets a stored flow definition with its 24-hour operational statistics.
@@ -137,91 +111,237 @@ defmodule PgFlow.Definitions do
 
   @doc """
   Gets a scheduled definition with its stored schedule and operational data.
+
+  Pass `:backend` to override automatic backend selection.
   """
-  @spec get_cron(module(), String.t()) :: {:ok, CronSummary.t()} | {:error, :not_found | term()}
-  def get_cron(repo, flow_slug) when is_binary(flow_slug) do
-    with {:ok, records} <- cron_records(repo, flow_slug, 1, :exact),
-         [record] <- records do
-      {:ok, [record] |> summarize_crons(repo) |> hd()}
+  @spec get_cron(module(), String.t(), keyword()) :: {:ok, CronSummary.t()} | {:error, term()}
+  def get_cron(repo, flow_slug, opts \\ []) when is_binary(flow_slug) do
+    with {:ok, backend} <- resolve_backend(repo, opts),
+         [record] <- cron_records(repo, backend, {:exact, flow_slug}, 1) do
+      {:ok, record}
     else
       [] -> {:error, :not_found}
       {:error, reason} -> {:error, reason}
-    end
-  end
-
-  @doc """
-  Lists scheduled definitions in deterministic slug order.
-
-  Supported options are `:cursor` and `:limit`.
-  """
-  @spec list_crons(module(), keyword()) :: {:ok, [CronSummary.t()]} | {:error, term()}
-  def list_crons(repo, opts \\ []) do
-    cursor = Keyword.get(opts, :cursor)
-    limit = Helpers.positive_limit(opts, @default_limit)
-
-    with {:ok, records} <- cron_records(repo, cursor, limit, :after) do
-      {:ok, summarize_crons(records, repo)}
-    end
-  end
-
-  @doc """
-  Counts scheduled PgFlow definitions.
-  """
-  @spec count_crons(module()) :: {:ok, non_neg_integer()} | {:error, term()}
-  def count_crons(repo) do
-    case SQL.query(
-           repo,
-           """
-           SELECT COUNT(*)
-           FROM pgflow.flows AS flow
-           INNER JOIN cron.job AS job ON job.jobname = 'pgflow:' || flow.flow_slug
-           """,
-           []
-         ) do
-      {:ok, %{rows: [[count]]}} -> {:ok, count}
-      {:error, reason} -> {:error, reason}
-    end
-  end
-
-  @doc """
-  Unschedules the pg_cron entry for a PgFlow definition.
-
-  An absent schedule is a successful no-op, and a dangling `pgflow:<slug>`
-  schedule whose stored flow definition is missing is also removed.
-
-  Schedule ownership is preserved: only entries owned by the current database
-  role are removed, including when the caller is a superuser. When a
-  `pgflow:<slug>` schedule remains visible under another role afterwards, the
-  schedule keeps firing and `{:error, :not_owned}` is returned. Row-level
-  security on `cron.job` hides other roles' schedules from regular roles, so
-  only callers that can see the surviving entry (such as superusers) receive
-  the error.
-  """
-  @spec unschedule(module(), String.t() | atom()) ::
-          :ok | {:error, :invalid_flow_slug | :not_owned | term()}
-  def unschedule(repo, flow_slug) do
-    with {:ok, flow_slug} <- Helpers.cast_flow_slug(flow_slug),
-         :ok <- Flows.validate_slug(repo, flow_slug),
-         job_name = "pgflow:#{flow_slug}",
-         {:ok, _result} <-
-           SQL.query(
-             repo,
-             """
-             SELECT cron.unschedule(jobid)
-             FROM cron.job
-             WHERE jobname = $1 AND username = CURRENT_USER
-             """,
-             [job_name]
-           ) do
-      ensure_no_foreign_schedule(repo, job_name)
     end
   rescue
     error in [Postgrex.Error, DBConnection.ConnectionError] -> {:error, error}
   end
 
+  @doc """
+  Lists scheduled definitions in deterministic slug order.
+
+  Supported options are `:cursor`, `:limit` and `:backend`.
+  """
+  @spec list_crons(module(), keyword()) :: {:ok, [CronSummary.t()]} | {:error, term()}
+  def list_crons(repo, opts \\ []) do
+    with {:ok, backend} <- resolve_backend(repo, opts) do
+      limit = Helpers.positive_limit(opts, @default_limit)
+      {:ok, cron_records(repo, backend, {:after, opts[:cursor]}, limit)}
+    end
+  rescue
+    error in [Postgrex.Error, DBConnection.ConnectionError] -> {:error, error}
+  end
+
+  @doc """
+  Counts scheduled PgFlow definitions on the selected `:backend`.
+  """
+  @spec count_crons(module(), keyword()) :: {:ok, non_neg_integer()} | {:error, term()}
+  def count_crons(repo, opts \\ []) do
+    case resolve_backend(repo, opts) do
+      {:ok, :disabled} -> {:ok, 0}
+      {:ok, backend} -> {:ok, repo.aggregate(cron_query(backend), :count, :flow_slug)}
+      {:error, reason} -> {:error, reason}
+    end
+  rescue
+    error in [Postgrex.Error, DBConnection.ConnectionError] -> {:error, error}
+  end
+
+  @doc """
+  Registers or updates a recurring schedule and returns the backend used.
+
+  ## Options
+
+    * `:backend` - `:auto` (default), `:pg_cron`, `:elixir` or `:disabled`.
+    * `:input` - JSON object passed to each run. Defaults to `%{}`.
+    * `:active` - Enable the schedule immediately. Defaults to `true`.
+    * `:timezone` - Elixir schedule timezone. Defaults to the repo's configured
+      `:cron_timezone` or `"Etc/UTC"`. PostgreSQL uses its global `cron.timezone`.
+
+  ## Examples
+
+      PgFlow.Definitions.schedule(MyApp.Repo, :daily_report, "0 8 * * *", input: %{region: "east"})
+  """
+  @spec schedule(module(), atom() | String.t(), String.t(), keyword()) ::
+          {:ok, :pg_cron | :elixir} | {:error, term()}
+  def schedule(repo, flow_slug, expression, opts \\ []) do
+    input = Keyword.get(opts, :input, %{})
+    active = Keyword.get(opts, :active, true)
+    timezone = Keyword.get_lazy(opts, :timezone, fn -> default_timezone(repo) end)
+
+    with {:ok, backend, slug} <- write_target(repo, flow_slug, opts),
+         :ok <- validate_schedule(expression, input, active, timezone) do
+      args = [slug, expression, input, timezone, Atom.to_string(backend)]
+
+      repo.transact(fn -> register_schedule(repo, backend, slug, active, args) end)
+    end
+  rescue
+    error in [Postgrex.Error, DBConnection.ConnectionError] -> {:error, error}
+  end
+
+  @doc """
+  Pauses or resumes a schedule on the selected `:backend`.
+
+  Resuming an Elixir schedule skips occurrences missed while paused.
+
+      PgFlow.Definitions.set_cron_active(MyApp.Repo, :daily_report, false)
+  """
+  @spec set_cron_active(module(), atom() | String.t(), boolean(), keyword()) ::
+          :ok | {:error, term()}
+  def set_cron_active(repo, flow_slug, active, opts \\ []) when is_boolean(active) do
+    with {:ok, backend, slug} <- write_target(repo, flow_slug, opts),
+         {:ok, _} <- repo.transact(fn -> update_active(repo, backend, slug, active) end) do
+      :ok
+    end
+  rescue
+    error in [Postgrex.Error, DBConnection.ConnectionError] -> {:error, error}
+  end
+
+  @doc """
+  Removes a schedule from the selected `:backend`, even if its definition
+  is missing. An absent schedule is a successful no-op.
+
+  Only pg_cron entries owned by the current database role are removed.
+  If another role's entry remains visible, returns `{:error, :not_owned}`.
+  Row-level security on `cron.job` can hide other roles' schedules.
+
+      PgFlow.Definitions.unschedule(MyApp.Repo, :daily_report)
+  """
+  @spec unschedule(module(), String.t() | atom(), keyword()) :: :ok | {:error, term()}
+  def unschedule(repo, flow_slug, opts \\ []) do
+    with {:ok, backend, slug} <- write_target(repo, flow_slug, opts) do
+      remove_schedule(repo, backend, slug)
+    end
+  rescue
+    error in [Postgrex.Error, DBConnection.ConnectionError] -> {:error, error}
+  end
+
+  defp resolve_backend(repo, opts), do: Backend.resolve(repo, Keyword.get(opts, :backend, :auto))
+
+  defp write_target(repo, flow_slug, opts) do
+    with {:ok, backend} when backend != :disabled <- resolve_backend(repo, opts),
+         {:ok, slug} <- Helpers.cast_flow_slug(flow_slug),
+         :ok <- Flows.validate_slug(repo, slug) do
+      {:ok, backend, slug}
+    else
+      {:ok, :disabled} -> {:error, :cron_disabled}
+      {:error, reason} -> {:error, reason}
+    end
+  end
+
+  defp default_timezone(repo) do
+    config = :persistent_term.get({PgFlow, :config}, [])
+    if config[:repo] == repo, do: Keyword.get(config, :cron_timezone, "Etc/UTC"), else: "Etc/UTC"
+  end
+
+  defp validate_schedule(_, input, _, _) when not is_map(input), do: {:error, :invalid_input}
+
+  defp validate_schedule(_, _, active, _) when not is_boolean(active),
+    do: {:error, :invalid_active}
+
+  defp validate_schedule(_, _, _, tz) when not is_binary(tz) or tz == "",
+    do: {:error, :invalid_timezone}
+
+  defp validate_schedule(expr, _, _, _) when not is_binary(expr),
+    do: {:error, :invalid_cron_expression}
+
+  defp validate_schedule(expression, _, _, _) do
+    case CronParser.parse(expression) do
+      {:ok, _} -> :ok
+      {:error, _} -> {:error, :invalid_cron_expression}
+    end
+  end
+
+  defp register_schedule(repo, backend, slug, active, args) do
+    with {:ok, _} <-
+           repo.query("SELECT pgflow.schedule_cron($1, $2, $3::jsonb, $4, $5)", args) do
+      update_active(repo, backend, slug, active)
+    end
+  end
+
+  defp update_active(repo, :pg_cron, slug, active) do
+    job_name = "pgflow:#{slug}"
+
+    sql = """
+    SELECT cron.alter_job(jobid, active => $2)
+    FROM cron.job
+    WHERE jobname = $1 AND username = CURRENT_USER
+    """
+
+    case repo.query(sql, [job_name, active]) do
+      {:ok, %{num_rows: 0}} ->
+        with :ok <- ensure_no_foreign_schedule(repo, job_name), do: {:error, :not_found}
+
+      {:ok, _} ->
+        {:ok, :pg_cron}
+
+      {:error, reason} ->
+        {:error, reason}
+    end
+  end
+
+  defp update_active(repo, :elixir, slug, active) do
+    query =
+      from(s in CronSchedule,
+        where: s.flow_slug == ^slug,
+        lock: "FOR UPDATE",
+        select: {s, fragment("now()")}
+      )
+
+    with {%CronSchedule{} = schedule, now} <- repo.one(query),
+         {:ok, next} <- schedule_next_run(schedule, active, now) do
+      repo.update_all(from(s in CronSchedule, where: s.flow_slug == ^slug),
+        set: [active: active, next_run_at: next, updated_at: now]
+      )
+
+      {:ok, :elixir}
+    else
+      nil -> {:error, :not_found}
+      {:error, reason} -> {:error, reason}
+    end
+  end
+
+  defp schedule_next_run(%{active: true, next_run_at: %DateTime{} = next}, true, _now),
+    do: {:ok, next}
+
+  defp schedule_next_run(schedule, _active, now) do
+    case Expression.next_run_at(schedule.cron_expression, schedule.timezone, now) do
+      {:ok, next} -> {:ok, next}
+      {:error, :invalid_timezone} -> {:error, :invalid_timezone}
+      {:error, _} -> {:error, :invalid_cron_expression}
+    end
+  end
+
+  defp remove_schedule(repo, :elixir, slug) do
+    repo.delete_all(from(s in CronSchedule, where: s.flow_slug == ^slug))
+    :ok
+  end
+
+  defp remove_schedule(repo, :pg_cron, slug) do
+    job_name = "pgflow:#{slug}"
+
+    sql = """
+    SELECT cron.unschedule(jobid)
+    FROM cron.job
+    WHERE jobname = $1 AND username = CURRENT_USER
+    """
+
+    with {:ok, _} <- repo.query(sql, [job_name]) do
+      ensure_no_foreign_schedule(repo, job_name)
+    end
+  end
+
   defp ensure_no_foreign_schedule(repo, job_name) do
-    case SQL.query(
-           repo,
+    case repo.query(
            "SELECT EXISTS(SELECT 1 FROM cron.job WHERE jobname = $1)",
            [job_name]
          ) do
@@ -368,26 +488,48 @@ defmodule PgFlow.Definitions do
     }
   end
 
-  defp cron_records(repo, slug, limit, :exact),
-    do: repo |> SQL.query(@exact_cron_sql, [slug, limit]) |> cron_record_result()
-
-  defp cron_records(repo, slug, limit, :after),
-    do: repo |> SQL.query(@after_cron_sql, [slug, limit]) |> cron_record_result()
-
-  defp cron_record_result({:ok, %{rows: rows}}), do: {:ok, Enum.map(rows, &cron_record/1)}
-  defp cron_record_result({:error, reason}), do: {:error, reason}
-
-  defp cron_record([flow_slug, flow_type, expression, active, attempts, delay, timeout]) do
-    %{
-      flow_slug: flow_slug,
-      flow_type: flow_type,
-      cron_expression: expression,
-      is_active: active,
-      opt_max_attempts: attempts,
-      opt_base_delay: delay,
-      opt_timeout: timeout
-    }
+  defp cron_query(:pg_cron) do
+    from(f in Flow,
+      join: job in "job",
+      prefix: "cron",
+      on: job.jobname == fragment("'pgflow:' || ?", f.flow_slug),
+      select: %{
+        cron_expression: job.schedule,
+        is_active: coalesce(job.active, true),
+        timezone: fragment("current_setting('cron.timezone', true)")
+      }
+    )
   end
+
+  defp cron_query(:elixir) do
+    from(f in Flow,
+      join: s in CronSchedule,
+      on: s.flow_slug == f.flow_slug,
+      select: %{cron_expression: s.cron_expression, is_active: s.active, timezone: s.timezone}
+    )
+  end
+
+  defp cron_records(_repo, :disabled, _, _), do: []
+
+  defp cron_records(repo, backend, filter, limit) do
+    backend
+    |> cron_query()
+    |> filter_crons(filter)
+    |> order_by([f], asc: f.flow_slug)
+    |> limit(^limit)
+    |> select_merge([f], %{
+      flow_slug: f.flow_slug,
+      flow_type: coalesce(f.flow_type, "flow"),
+      opt_max_attempts: f.opt_max_attempts,
+      opt_base_delay: f.opt_base_delay,
+      opt_timeout: f.opt_timeout
+    })
+    |> repo.all()
+    |> summarize_crons(repo)
+  end
+
+  defp filter_crons(query, {:exact, slug}), do: where(query, [f], f.flow_slug == ^slug)
+  defp filter_crons(query, {:after, cursor}), do: after_slug(query, cursor)
 
   defp summarize_crons([], _repo), do: []
 
@@ -395,7 +537,7 @@ defmodule PgFlow.Definitions do
     slugs = Enum.map(records, & &1.flow_slug)
     statistics = statistics_by_slug(repo, slugs)
     last_runs = last_runs_by_slug(repo, slugs)
-    time_zone = cron_time_zone(repo)
+    now = DateTime.utc_now()
 
     Enum.map(records, fn record ->
       record
@@ -403,7 +545,11 @@ defmodule PgFlow.Definitions do
       |> Map.merge(
         Map.get(last_runs, record.flow_slug, %{last_run_at: nil, last_run_status: nil})
       )
-      |> Map.put(:next_run_at, calculate_next_run(record.cron_expression, time_zone))
+      |> Map.delete(:timezone)
+      |> Map.put(
+        :next_run_at,
+        Expression.next_run_at_or_nil(record.cron_expression, record.timezone, now)
+      )
       |> CronSummary.new()
     end)
   end
@@ -420,33 +566,5 @@ defmodule PgFlow.Definitions do
     })
     |> repo.all()
     |> Map.new(fn %{flow_slug: flow_slug} = run -> {flow_slug, Map.delete(run, :flow_slug)} end)
-  end
-
-  defp cron_time_zone(repo) do
-    case SQL.query(repo, @cron_timezone_sql, []) do
-      {:ok, %{rows: [[time_zone]]}} when is_binary(time_zone) -> normalize_time_zone(time_zone)
-      _error -> nil
-    end
-  end
-
-  defp normalize_time_zone(time_zone) when time_zone in ["GMT", "UTC"], do: "Etc/UTC"
-  defp normalize_time_zone(time_zone), do: time_zone
-
-  defp calculate_next_run(nil, _time_zone), do: nil
-  defp calculate_next_run(_expression, nil), do: nil
-
-  defp calculate_next_run(expression, time_zone) do
-    time_zone_database = Calendar.get_time_zone_database()
-
-    with {:ok, %CronExpression{reboot: false} = cron_expression} <- CronParser.parse(expression),
-         {:ok, local_now} <-
-           DateTime.shift_zone(DateTime.utc_now(), time_zone, time_zone_database),
-         {:ok, local_next_run} <- CronScheduler.get_next_run_date(cron_expression, local_now),
-         {:ok, next_run} <-
-           DateTime.shift_zone(local_next_run, "Etc/UTC", time_zone_database) do
-      next_run
-    else
-      _error -> nil
-    end
   end
 end

@@ -43,7 +43,7 @@ defmodule PgFlow.Upstream.HarnessReportingTest do
     target = UpstreamHarness.manifest()["target"]
     assert target["upstream_sha"] == "baa9e43f5f9122133deacbc3e8ffc80e284b4f50"
     assert target["upstream_release"] == "0.17.2"
-    assert {target["core_version"], target["helpers_version"]} == {3, 7}
+    assert {target["core_version"], target["helpers_version"]} == {3, 8}
     assert target["claim_signature"] == "pgflow.start_tasks(text,bigint[],uuid,text,text)"
     assert target["compile_signature"] == "pgflow.ensure_flow_compiled(text,jsonb,text,jsonb)"
   end

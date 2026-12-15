@@ -32,11 +32,11 @@ A native Elixir implementation of [pgflow](https://pgflow.dev) — a PostgreSQL-
 - Elixir 1.18+
 - PostgreSQL 17+ with:
   - **pgmq** — pgflow's queue backbone. The `mix pgflow.gen.pgmq_migration` task installs it via SQL (works on Neon, self-hosted, and any plain Postgres). Skip this step if your environment already ships pgmq (e.g. Supabase projects or managed services where pgmq is pre-enabled).
-  - **pg_cron** (only for cron-scheduled flows/jobs) — requires two server-level settings before `CREATE EXTENSION pg_cron` will succeed:
+  - **pg_cron** (optional) — requires two server-level settings before `CREATE EXTENSION pg_cron` will succeed:
     - `shared_preload_libraries = 'pg_cron'` (requires a Postgres restart)
     - `cron.database_name = '<your_app_db>'` — pg_cron's metadata lives in exactly one DB; defaults to `postgres`
 
-    Supported on Neon, AWS RDS (PG 12.5+), Aurora (PG 12.6+), and Supabase — each with its own setup path (parameter groups, API calls, etc. — check your host's docs). If your host doesn't support pg_cron, generate extensions with `mix pgflow.gen.postgres_extensions_migration --no-cron` — cron-scheduled flows/jobs become unavailable but the rest of pgflow works.
+    Supported on Neon, AWS RDS (PG 12.5+), Aurora (PG 12.6+), and Supabase — each with its own setup path (parameter groups, API calls, etc. — check your host's docs). If your host doesn't support pg_cron, generate extensions with `mix pgflow.gen.postgres_extensions_migration --no-cron`. PgFlow then runs recurring schedules in Elixir.
   - Standard extensions: `citext`, `pg_trgm`, `pgcrypto`.
 - An Ecto repository
 
@@ -87,7 +87,7 @@ port 54323, so run only one at a time.
 **For your application**, generate consumer migrations using the setup tasks. Each writes one wrapper migration into your app's `priv/repo/migrations/`:
 
 ```bash
-# 1. Install required Postgres extensions (citext, pg_trgm, pgcrypto, pg_cron).
+# 1. Install citext, pg_trgm, pgcrypto and optionally pg_cron.
 #    Pass `--no-cron` if pg_cron isn't available on your host.
 mix pgflow.gen.postgres_extensions_migration
 
@@ -265,7 +265,7 @@ mix ecto.migrate
 
 ## Cron Scheduling
 
-Both flows and jobs support cron scheduling via [pg_cron](https://github.com/citusdata/pg_cron). Add a `cron` option to run on a schedule:
+By default, PgFlow uses [pg_cron](https://github.com/citusdata/pg_cron) when it is installed for the current database and the role has access to its schema. Otherwise a supervised Elixir process runs recurring flows and jobs. Declare the schedule on the module:
 
 ```elixir
 @flow queue: :daily_report, cron: [schedule: "0 9 * * *", input: %{"type" => "daily"}]
@@ -275,7 +275,21 @@ Both flows and jobs support cron scheduling via [pg_cron](https://github.com/cit
 @job queue: :cleanup, cron: [schedule: "@hourly"]
 ```
 
-The cron schedule SQL is generated automatically when you run `mix pgflow.gen.flow_migration` or `mix pgflow.gen.job_migration` and migrate.
+Apply **helpers V08** before deploying these workers or running new schedule migrations. On core V03 with helpers V07, run `mix pgflow.setup --upgrade` followed by `mix ecto.migrate`.
+
+Generate and apply a flow or job migration with `mix pgflow.gen.flow_migration` or `mix pgflow.gen.job_migration`. Both use portable SQL by default. Starting a worker never registers or changes schedules. You can also manage a compiled flow or job explicitly:
+
+```elixir
+PgFlow.Definitions.schedule(MyApp.Repo, "daily_report", "0 9 * * *", input: %{"type" => "daily"})
+PgFlow.Definitions.set_cron_active(MyApp.Repo, "daily_report", false)
+PgFlow.Definitions.unschedule(MyApp.Repo, "daily_report")
+```
+
+Set `cron_backend` in the PgFlow supervisor options. Use `:auto` (default), force `:elixir` or `:pg_cron`, or use `:disabled` to turn off cron in the application. Existing database jobs keep running independently. Match explicit backend choices in migrations with `--cron-backend elixir` or `--cron-backend pg_cron`. Use the same database role for registration and management. **Switching backends does not move schedules.** Unschedule on the old backend before registering on the new one to prevent duplicate runs. A runtime error reading `cron.job` surfaces as an error.
+
+The Elixir scheduler needs at least one running PgFlow supervisor. It polls at most `cron_poll_interval` milliseconds apart (default `15_000`). On first discovery it sets the next future occurrence. After downtime it fires an overdue schedule once. PostgreSQL row locks keep multiple nodes from starting the same occurrence twice. This protects run creation. Step handlers still need to tolerate retries.
+
+Use five-field cron expressions. The Elixir backend does not support `@reboot`. It defaults to `Etc/UTC`. For other zones configure an Elixir time zone database and set `cron_timezone:` on the supervisor, pass `timezone:` when scheduling, or use `--cron-timezone` in generated migrations. The `pg_cron` backend uses the server's cron timezone.
 
 ## Mix Tasks
 

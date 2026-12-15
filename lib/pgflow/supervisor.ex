@@ -14,7 +14,9 @@ defmodule PgFlow.Supervisor do
       PgFlow.Supervisor
       ├── Task.Supervisor (PgFlow.TaskSupervisor)
       ├── PgFlow.WorkerSupervisor
-      └── PgFlow.Worker.StalledTaskRecovery
+      ├── PgFlow.Worker.StalledTaskRecovery
+      ├── PgFlow.FlowStarter
+      └── PgFlow.Cron.Scheduler (automatic or Elixir backend)
 
   """
 
@@ -22,6 +24,7 @@ defmodule PgFlow.Supervisor do
   require Logger
 
   alias PgFlow.{Config, FlowStarter, Telemetry, WorkerSupervisor}
+  alias PgFlow.Cron.{Backend, Scheduler}
   alias PgFlow.Queries.Pgmq
   alias PgFlow.Signal
   alias PgFlow.Worker.StalledTaskRecovery
@@ -76,7 +79,8 @@ defmodule PgFlow.Supervisor do
          signal_strategy: signal_strategy,
          notify_throttle_ms: notify_throttle_ms,
          notify_trigger: Keyword.fetch!(config, :notify_trigger),
-         notify_lock_timeout_ms: Keyword.fetch!(config, :notify_lock_timeout_ms)}
+         notify_lock_timeout_ms: Keyword.fetch!(config, :notify_lock_timeout_ms)},
+        cron_child(repo, config[:cron_backend], config)
       ])
 
     # Use :rest_for_one so if TaskSupervisor crashes, WorkerSupervisor
@@ -89,6 +93,16 @@ defmodule PgFlow.Supervisor do
   end
 
   # Private Functions
+
+  defp cron_child(repo, backend, _config) when backend in [:pg_cron, :disabled] do
+    Backend.put_cached(repo, backend)
+    []
+  end
+
+  defp cron_child(repo, backend, config) do
+    if backend == :auto, do: Backend.clear_cached(repo), else: Backend.put_cached(repo, backend)
+    [{Scheduler, config}]
+  end
 
   defp notify_child(:notify, repo, throttle_ms),
     do: [{Signal.Notify, [repo: repo, notify_throttle_ms: throttle_ms]}]

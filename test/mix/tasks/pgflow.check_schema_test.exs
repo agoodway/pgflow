@@ -32,9 +32,21 @@ defmodule Mix.Tasks.Pgflow.CheckSchemaTest do
   describe "SchemaCheck.run/1" do
     test "passes on the fully upgraded test database" do
       assert PgFlow.Migration.current_version() == 3
-      assert PgFlow.HelpersMigration.current_version() == 7
+      assert PgFlow.HelpersMigration.current_version() == 8
       assert :ok = SchemaCheck.run(TestRepo)
       assert :ok = SchemaCheck.runtime_checks(TestRepo)
+    end
+
+    test "reports each missing V08 cron helper" do
+      for {kind, name} <- [
+            {"TABLE", "pgflow.cron_schedules"},
+            {"FUNCTION", "pgflow.pg_cron_available()"},
+            {"FUNCTION", "pgflow.schedule_cron(text,text,jsonb,text,text)"},
+            {"FUNCTION", "pgflow.unschedule_cron(text,text)"}
+          ] do
+        assert {:error, errors} = with_schema_change("DROP #{kind} #{name}")
+        assert Enum.any?(errors, &String.contains?(&1, String.trim_leading(name, "pgflow.")))
+      end
     end
 
     @tag :destructive_schema
@@ -101,6 +113,36 @@ defmodule Mix.Tasks.Pgflow.CheckSchemaTest do
                )
 
       assert Enum.any?(errors, &String.contains?(&1, "step_task_record layout"))
+    end
+  end
+
+  describe "SchemaCheck.warnings/2" do
+    test "warns only when the same schedule is active on both backends" do
+      assert {:error, :done} =
+               TestRepo.transaction(fn ->
+                 for backend <- ["elixir", "pg_cron"] do
+                   TestRepo.query!(
+                     "SELECT pgflow.schedule_cron('duplicate_schedule', '0 * * * *', '{}', 'Etc/UTC', $1)",
+                     [backend]
+                   )
+                 end
+
+                 assert Enum.any?(
+                          SchemaCheck.warnings(TestRepo),
+                          &String.contains?(&1, "duplicate_schedule")
+                        )
+
+                 TestRepo.query!(
+                   "UPDATE pgflow.cron_schedules SET active = false WHERE flow_slug = 'duplicate_schedule'"
+                 )
+
+                 refute Enum.any?(
+                          SchemaCheck.warnings(TestRepo),
+                          &String.contains?(&1, "duplicate_schedule")
+                        )
+
+                 TestRepo.rollback(:done)
+               end)
     end
   end
 

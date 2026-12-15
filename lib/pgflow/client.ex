@@ -58,16 +58,16 @@ defmodule PgFlow.Client do
     with {:ok, repo} <- get_repo(),
          {:ok, flow_slug} <- resolve_slug(flow_module_or_slug),
          {:ok, run_id, run_snapshot} <- Flows.start_flow_with_run(repo, flow_slug, input) do
-      :telemetry.execute(
-        [:pgflow, :run, :started],
-        %{system_time: System.system_time()},
-        %{flow_slug: flow_slug, run_id: run_id}
-      )
-
-      emit_post_start(repo, flow_slug, run_id, run_snapshot)
-
+      emit_run_started(repo, flow_slug, run_id, run_snapshot)
       {:ok, run_id}
     end
+  end
+
+  @doc false
+  @spec emit_run_started(module(), String.t(), String.t(), map()) :: :ok
+  def emit_run_started(repo, flow_slug, run_id, run_snapshot) do
+    emit_run_started(flow_slug, run_id)
+    emit_post_start(repo, flow_slug, run_id, run_snapshot)
   end
 
   @doc """

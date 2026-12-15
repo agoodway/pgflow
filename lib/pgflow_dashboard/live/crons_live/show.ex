@@ -21,33 +21,12 @@ if Code.ensure_loaded?(Phoenix.LiveView) do
         |> assign(:page_title, cron_slug)
         |> assign(:base_path, session["base_path"] || "/pgflow")
         |> assign(:cron_slug, cron_slug)
-        |> load_cron()
 
-      if socket.assigns.cron do
-        socket =
-          socket
-          |> load_run_history()
-          |> load_recent_runs()
-          |> LiveHelpers.subscribe_to_updates()
-          |> LiveHelpers.schedule_refresh()
-
-        {:ok, socket}
-      else
-        {:ok, push_navigate(socket, to: "#{socket.assigns.base_path}/crons")}
-      end
+      {:ok, socket |> LiveHelpers.subscribe_to_updates() |> load_cron()}
     end
 
     @impl true
-    def handle_info(:refresh, socket) do
-      socket =
-        socket
-        |> load_cron()
-        |> load_run_history()
-        |> load_recent_runs()
-        |> LiveHelpers.schedule_refresh()
-
-      {:noreply, socket}
-    end
+    def handle_info(:refresh, socket), do: {:noreply, load_cron(socket)}
 
     @impl true
     def handle_info({:pgflow, _run_id, {:run_completed, _}}, socket) do
@@ -64,8 +43,15 @@ if Code.ensure_loaded?(Phoenix.LiveView) do
 
     defp load_cron(socket) do
       case Definitions.get_cron(socket.assigns.repo, socket.assigns.cron_slug) do
-        {:ok, cron} -> assign(socket, :cron, CronPresentation.present(cron))
-        {:error, _} -> assign(socket, :cron, nil)
+        {:ok, cron} ->
+          socket
+          |> assign(:cron, CronPresentation.present(cron))
+          |> load_run_history()
+          |> load_recent_runs()
+          |> LiveHelpers.schedule_refresh()
+
+        {:error, _} ->
+          push_navigate(socket, to: "#{socket.assigns.base_path}/crons")
       end
     end
 

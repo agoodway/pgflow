@@ -8,7 +8,7 @@
   },
   "target": {
     "core_version": 3,
-    "helpers_version": 7,
+    "helpers_version": 8,
     "upstream_sha": "baa9e43f5f9122133deacbc3e8ffc80e284b4f50",
     "upstream_release": "0.17.2",
     "task_statuses": [
@@ -75,6 +75,16 @@
         }
       ],
       "extra_columns": [
+        {"schema": "pgflow", "table": "cron_schedules", "column": "active"},
+        {"schema": "pgflow", "table": "cron_schedules", "column": "cron_expression"},
+        {"schema": "pgflow", "table": "cron_schedules", "column": "flow_slug"},
+        {"schema": "pgflow", "table": "cron_schedules", "column": "input"},
+        {"schema": "pgflow", "table": "cron_schedules", "column": "inserted_at"},
+        {"schema": "pgflow", "table": "cron_schedules", "column": "last_run_at"},
+        {"schema": "pgflow", "table": "cron_schedules", "column": "last_run_id"},
+        {"schema": "pgflow", "table": "cron_schedules", "column": "next_run_at"},
+        {"schema": "pgflow", "table": "cron_schedules", "column": "timezone"},
+        {"schema": "pgflow", "table": "cron_schedules", "column": "updated_at"},
         {"schema": "pgflow", "table": "flows", "column": "flow_type"},
         {"schema": "pgflow", "table": "pgflow_version", "column": "placeholder"},
         {"schema": "pgflow", "table": "extensions_version", "column": "placeholder"},
@@ -95,6 +105,16 @@
         {"schema": "pgflow", "table": "step_progress", "column": "step_status"}
       ],
       "extra_type_attributes": [
+        {"schema": "pgflow", "type": "cron_schedules", "attribute": "active"},
+        {"schema": "pgflow", "type": "cron_schedules", "attribute": "cron_expression"},
+        {"schema": "pgflow", "type": "cron_schedules", "attribute": "flow_slug"},
+        {"schema": "pgflow", "type": "cron_schedules", "attribute": "input"},
+        {"schema": "pgflow", "type": "cron_schedules", "attribute": "inserted_at"},
+        {"schema": "pgflow", "type": "cron_schedules", "attribute": "last_run_at"},
+        {"schema": "pgflow", "type": "cron_schedules", "attribute": "last_run_id"},
+        {"schema": "pgflow", "type": "cron_schedules", "attribute": "next_run_at"},
+        {"schema": "pgflow", "type": "cron_schedules", "attribute": "timezone"},
+        {"schema": "pgflow", "type": "cron_schedules", "attribute": "updated_at"},
         {"schema": "pgflow", "type": "step_task_record", "attribute": "attempts_count"},
         {"schema": "pgflow", "type": "flows", "attribute": "flow_type"},
         {"schema": "pgflow", "type": "pgflow_version", "attribute": "placeholder"},
@@ -126,7 +146,10 @@
         "flow_exists",
         "get_flow_input",
         "get_step_output",
-        "register_worker"
+        "pg_cron_available",
+        "register_worker",
+        "schedule_cron",
+        "unschedule_cron"
       ],
       "extra_schemas": ["realtime"],
       "parameter_name_only_functions": ["start_tasks", "mark_worker_stopped"]

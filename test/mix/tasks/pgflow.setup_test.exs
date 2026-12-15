@@ -34,17 +34,17 @@ defmodule Mix.Tasks.Pgflow.SetupTest do
       assert output =~ "Created migration:"
 
       [migration_file] = File.ls!(@test_migrations_path)
-      assert migration_file =~ ~r/^\d{14}_upgrade_pgflow_core_v03_helpers_v07\.exs$/
+      assert migration_file =~ ~r/^\d{14}_upgrade_pgflow_core_v03_helpers_v08\.exs$/
 
       content = File.read!(Path.join(@test_migrations_path, migration_file))
 
       assert content =~
-               "defmodule PgFlow.TestRepo.Migrations.UpgradePgflowCoreV03HelpersV07 do"
+               "defmodule PgFlow.TestRepo.Migrations.UpgradePgflowCoreV03HelpersV08 do"
 
       core_index = content |> :binary.match("PgFlow.Migration.up(version: 3)") |> elem(0)
 
       helpers_index =
-        content |> :binary.match("PgFlow.HelpersMigration.up(version: 7)") |> elem(0)
+        content |> :binary.match("PgFlow.HelpersMigration.up(version: 8)") |> elem(0)
 
       assert core_index < helpers_index
       assert content =~ "mix pgflow.audit_slugs"
@@ -68,7 +68,7 @@ defmodule Mix.Tasks.Pgflow.SetupTest do
       assert File.read!(old_path) == "old wrapper\n"
 
       files = File.ls!(@test_migrations_path)
-      assert Enum.any?(files, &(&1 =~ ~r/^\d{14}_upgrade_pgflow_core_v03_helpers_v07\.exs$/))
+      assert Enum.any?(files, &(&1 =~ ~r/^\d{14}_upgrade_pgflow_core_v03_helpers_v08\.exs$/))
       assert length(files) == 2
     end
 
@@ -85,7 +85,7 @@ defmodule Mix.Tasks.Pgflow.SetupTest do
       end)
 
       [migration_file] = File.ls!(@test_migrations_path)
-      assert migration_file =~ ~r/^\d{14}_upgrade_pgflow_core_v03_helpers_v07\.exs$/
+      assert migration_file =~ ~r/^\d{14}_upgrade_pgflow_core_v03_helpers_v08\.exs$/
       content = File.read!(Path.join(@test_migrations_path, migration_file))
       assert content =~ "PgFlowDashboard.Migration.up()"
     end
@@ -105,7 +105,7 @@ defmodule Mix.Tasks.Pgflow.SetupTest do
       content = File.read!(Path.join(@test_migrations_path, migration_file))
 
       core_index = :binary.match(content, "PgFlow.Migration.up(version: 3)") |> elem(0)
-      helpers_index = :binary.match(content, "PgFlow.HelpersMigration.up(version: 7)") |> elem(0)
+      helpers_index = :binary.match(content, "PgFlow.HelpersMigration.up(version: 8)") |> elem(0)
 
       assert core_index < helpers_index
     end
@@ -126,7 +126,7 @@ defmodule Mix.Tasks.Pgflow.SetupTest do
 
       assert content =~ "forward-only"
       assert content =~ "PgFlow.Migration.up(version: 3)"
-      assert content =~ "PgFlow.HelpersMigration.up(version: 7)"
+      assert content =~ "PgFlow.HelpersMigration.up(version: 8)"
       refute content =~ "PgFlow.HelpersMigration.down()"
       refute content =~ "PgFlow.Migration.down()"
     end

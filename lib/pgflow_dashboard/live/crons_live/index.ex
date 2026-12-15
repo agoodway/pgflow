@@ -8,6 +8,7 @@ if Code.ensure_loaded?(Phoenix.LiveView) do
 
     use Phoenix.LiveView
 
+    alias PgFlow.Cron.Backend
     alias PgFlow.Definitions
     alias PgFlowDashboard.Components.{Layouts, TypeBadge}
     alias PgFlowDashboard.Live.{CronPresentation, LiveHelpers}
@@ -25,6 +26,7 @@ if Code.ensure_loaded?(Phoenix.LiveView) do
         |> assign(:base_path, session["base_path"] || "/pgflow")
         |> assign(:cursor, nil)
         |> assign(:has_more, false)
+        |> assign(:cron_backend, nil)
         |> assign(:total_count, 0)
         |> assign(:crons_count, 0)
         |> stream_configure(:crons, dom_id: &"cron-#{&1.cron.flow_slug}")
@@ -36,108 +38,80 @@ if Code.ensure_loaded?(Phoenix.LiveView) do
     end
 
     @impl true
+    def handle_event("load_more", _, %{assigns: %{has_more: false}} = socket),
+      do: {:noreply, socket}
+
     def handle_event("load_more", _, socket) do
-      {:ok, crons} =
-        Definitions.list_crons(socket.assigns.repo,
-          cursor: socket.assigns.cursor,
-          limit: @page_size + 1
-        )
+      opts = [
+        backend: socket.assigns.cron_backend,
+        cursor: socket.assigns.cursor,
+        limit: @page_size + 1
+      ]
 
-      crons = present_crons(crons)
-
-      {crons, has_more} = LiveHelpers.paginate_results(crons, @page_size)
-      new_cursor = if crons != [], do: List.last(crons).cron.flow_slug, else: nil
-      new_count = socket.assigns.crons_count + length(crons)
-
-      socket =
-        socket
-        |> stream(:crons, crons)
-        |> assign(:cursor, new_cursor)
-        |> assign(:has_more, has_more)
-        |> assign(:crons_count, new_count)
-
-      {:noreply, socket}
+      case Definitions.list_crons(socket.assigns.repo, opts) do
+        {:ok, crons} -> {:noreply, assign_page(socket, crons, @page_size, false)}
+        {:error, _} -> {:noreply, load_failed(socket)}
+      end
     end
 
     @impl true
     def handle_info(:refresh, socket) do
-      socket =
-        socket
-        |> refresh_crons()
-        |> LiveHelpers.schedule_refresh()
-
-      {:noreply, socket}
+      {:noreply, socket |> load_crons() |> LiveHelpers.schedule_refresh()}
     end
 
     @impl true
     def handle_info(_, socket), do: {:noreply, socket}
 
     defp load_crons(socket) do
-      {:ok, total_count} = Definitions.count_crons(socket.assigns.repo)
-      view_mode = LiveHelpers.determine_view_mode(total_count, @card_threshold)
+      repo = socket.assigns.repo
+      limit = max(socket.assigns.crons_count, @page_size)
 
-      case view_mode do
-        :card ->
-          {:ok, crons} = Definitions.list_crons(socket.assigns.repo)
-          crons = present_crons(crons)
+      with {:ok, backend} <- Backend.resolve(repo),
+           {:ok, total_count} <- Definitions.count_crons(repo, backend: backend),
+           {:ok, crons} <- Definitions.list_crons(repo, backend: backend, limit: limit + 1) do
+        socket =
+          assign(socket, cron_error: nil, cron_backend: backend, total_count: total_count)
 
-          socket
-          |> assign(:view_mode, :card)
-          |> assign(:total_count, total_count)
-          |> assign(:crons, crons)
+        case LiveHelpers.determine_view_mode(total_count, @card_threshold) do
+          :card ->
+            assign(socket,
+              view_mode: :card,
+              crons: present_crons(crons),
+              crons_count: 0,
+              has_more: false
+            )
 
-        :list ->
-          {:ok, crons} = Definitions.list_crons(socket.assigns.repo, limit: @page_size + 1)
-          crons = present_crons(crons)
-          {crons, has_more} = LiveHelpers.paginate_results(crons, @page_size)
-          cursor = if crons != [], do: List.last(crons).cron.flow_slug, else: nil
-
-          socket
-          |> assign(:view_mode, :list)
-          |> assign(:total_count, total_count)
-          |> assign(:crons_count, length(crons))
-          |> assign(:cursor, cursor)
-          |> assign(:has_more, has_more)
-          |> stream(:crons, crons, reset: true)
-      end
-    end
-
-    defp refresh_crons(socket) do
-      {:ok, total_count} = Definitions.count_crons(socket.assigns.repo)
-      new_view_mode = LiveHelpers.determine_view_mode(total_count, @card_threshold)
-
-      if new_view_mode != socket.assigns.view_mode do
-        load_crons(socket)
+          :list ->
+            assign_page(socket, crons, limit, true)
+        end
       else
-        update_crons(socket, total_count)
+        {:error, _} -> load_failed(socket)
       end
     end
 
-    defp update_crons(socket, total_count) do
-      case socket.assigns.view_mode do
-        :card ->
-          {:ok, crons} = Definitions.list_crons(socket.assigns.repo)
-          crons = present_crons(crons)
+    defp assign_page(socket, crons, limit, reset?) do
+      {page, has_more} = LiveHelpers.paginate_results(crons, limit)
+      cursor = if page != [], do: List.last(page).flow_slug
+      count = if reset?, do: length(page), else: socket.assigns.crons_count + length(page)
 
-          socket
-          |> assign(:total_count, total_count)
-          |> assign(:crons, crons)
-
-        :list ->
-          current_count = max(socket.assigns.crons_count, @page_size)
-          {:ok, crons} = Definitions.list_crons(socket.assigns.repo, limit: current_count + 1)
-          crons = present_crons(crons)
-          {crons, has_more} = LiveHelpers.paginate_results(crons, current_count)
-          cursor = if crons != [], do: List.last(crons).cron.flow_slug, else: nil
-
-          socket
-          |> assign(:total_count, total_count)
-          |> assign(:crons_count, length(crons))
-          |> assign(:cursor, cursor)
-          |> assign(:has_more, has_more)
-          |> stream(:crons, crons, reset: true)
-      end
+      socket
+      |> stream(:crons, present_crons(page), reset: reset?)
+      |> assign(view_mode: :list, cursor: cursor, has_more: has_more, crons_count: count)
     end
+
+    defp load_failed(socket) do
+      assign(socket,
+        cron_backend: nil,
+        view_mode: :error,
+        has_more: false,
+        cron_error: "Unable to load schedules. Retrying automatically."
+      )
+    end
+
+    defp subtitle(:disabled), do: "Recurring schedules are disabled"
+    defp subtitle(:elixir), do: "Scheduled recurring jobs · Elixir"
+    defp subtitle(:pg_cron), do: "Scheduled recurring jobs · pg_cron"
+    defp subtitle(nil), do: "Scheduled recurring jobs"
 
     defp present_crons(crons), do: Enum.map(crons, &CronPresentation.present/1)
 
@@ -145,18 +119,21 @@ if Code.ensure_loaded?(Phoenix.LiveView) do
     def render(assigns) do
       ~H"""
       <Layouts.dashboard_layout current_page={:crons} base_path={@base_path}>
-        <Layouts.page_header title="Crons" subtitle="Scheduled recurring jobs" />
+        <Layouts.page_header title="Crons" subtitle={subtitle(@cron_backend)} />
 
-        <%= if @view_mode == :card do %>
-          <.card_view crons={@crons} base_path={@base_path} />
-        <% else %>
-          <.list_view
-            streams={@streams}
-            base_path={@base_path}
-            crons_count={@crons_count}
-            total_count={@total_count}
-            has_more={@has_more}
-          />
+        <%= case @view_mode do %>
+          <% :error -> %>
+            <p role="alert" class="text-red-700 dark:text-red-400">{@cron_error}</p>
+          <% :card -> %>
+            <.card_view crons={@crons} base_path={@base_path} />
+          <% :list -> %>
+            <.list_view
+              streams={@streams}
+              base_path={@base_path}
+              crons_count={@crons_count}
+              total_count={@total_count}
+              has_more={@has_more}
+            />
         <% end %>
       </Layouts.dashboard_layout>
       """

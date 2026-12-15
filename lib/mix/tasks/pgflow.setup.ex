@@ -52,13 +52,11 @@ defmodule Mix.Tasks.Pgflow.Setup do
     * pgmq installed (run `mix pgflow.gen.pgmq_migration` to generate a
       migration that installs pgmq via SQL-only method — required unless
       your Postgres already provides pgmq, e.g. Supabase).
-    * `pg_cron` extension registered (`CREATE EXTENSION pg_cron` in an
-      earlier migration).
     * `citext`, `pg_trgm`, `pgcrypto` extensions registered.
 
   The typical migration order is:
 
-    1. `install_extensions` (citext, pg_trgm, pgcrypto, pg_cron)
+    1. `install_extensions` (citext, pg_trgm, pgcrypto, optional pg_cron)
     2. `install_pgmq` (from `mix pgflow.gen.pgmq_migration`)
     3. `setup_pgflow` (this task)
   """
