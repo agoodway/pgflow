@@ -143,6 +143,14 @@ defmodule PgflowDemo.UpstreamUpgradeFixture do
   @doc false
   def migrate_core_v03!(fixture) do
     with_fixture_repo(fixture, fn ->
+      Ecto.Migrator.run(PgflowDemo.Repo, @migrations_path, :up, to: core_v03_migration_version!())
+    end)
+  end
+
+  @spec migrate_helpers_v08!(t()) :: :ok
+  @doc false
+  def migrate_helpers_v08!(fixture) do
+    with_fixture_repo(fixture, fn ->
       Ecto.Migrator.run(PgflowDemo.Repo, @migrations_path, :up, all: true)
     end)
   end

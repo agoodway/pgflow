@@ -774,4 +774,75 @@ defmodule PgFlow.ConfigTest do
       end
     end
   end
+
+  describe "cron options" do
+    test "defaults to :auto backend, 15_000ms poll interval, and Etc/UTC timezone" do
+      config = Config.validate!(repo: ValidTestRepo)
+
+      assert config[:cron_backend] == :auto
+      assert config[:cron_poll_interval] == 15_000
+      assert config[:cron_timezone] == "Etc/UTC"
+    end
+
+    test "accepts all valid :cron_backend values" do
+      for backend <- [:auto, :pg_cron, :elixir, :disabled] do
+        config = Config.validate!(repo: ValidTestRepo, cron_backend: backend)
+
+        assert config[:cron_backend] == backend
+      end
+    end
+
+    test "rejects unknown :cron_backend values" do
+      assert_raise ArgumentError, ~r/cron_backend/, fn ->
+        Config.validate!(repo: ValidTestRepo, cron_backend: :oban)
+      end
+    end
+
+    test "accepts :cron_poll_interval up to the 5 minute limit" do
+      config = Config.validate!(repo: ValidTestRepo, cron_poll_interval: 300_000)
+
+      assert config[:cron_poll_interval] == 300_000
+    end
+
+    test "rejects non-positive :cron_poll_interval" do
+      for invalid <- [0, -1] do
+        assert_raise ArgumentError, ~r/cron_poll_interval/, fn ->
+          Config.validate!(repo: ValidTestRepo, cron_poll_interval: invalid)
+        end
+      end
+    end
+
+    test "rejects :cron_poll_interval exceeding the 5 minute limit" do
+      assert_raise ArgumentError,
+                   ~r/cron_poll_interval \(300001ms\) exceeds maximum allowed \(300000ms = 5 minutes\)/,
+                   fn ->
+                     Config.validate!(repo: ValidTestRepo, cron_poll_interval: 300_001)
+                   end
+    end
+
+    test "accepts valid :cron_timezone" do
+      config = Config.validate!(repo: ValidTestRepo, cron_timezone: "America/New_York")
+
+      assert config[:cron_timezone] == "America/New_York"
+    end
+
+    test "rejects empty or whitespace-only :cron_timezone" do
+      for blank <- ["", "   ", "\t\n"] do
+        assert_raise ArgumentError, ~r/cron_timezone must be a non-empty string/, fn ->
+          Config.validate!(repo: ValidTestRepo, cron_timezone: blank)
+        end
+      end
+    end
+
+    test "exposes cron options in schema/0" do
+      schema = Config.schema()
+
+      assert schema[:cron_backend][:default] == :auto
+      assert schema[:cron_backend][:type] == {:in, [:auto, :pg_cron, :elixir, :disabled]}
+      assert schema[:cron_poll_interval][:default] == 15_000
+      assert schema[:cron_poll_interval][:type] == :pos_integer
+      assert schema[:cron_timezone][:default] == "Etc/UTC"
+      assert schema[:cron_timezone][:type] == :string
+    end
+  end
 end

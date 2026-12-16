@@ -80,16 +80,7 @@ jobs:
         run: mix pgflow.sync_upstream --checkout "$PGFLOW_UPSTREAM_CHECKOUT" --sha "$PGFLOW_UPSTREAM_SHA" --version 03 --check
 
       - name: Install pgTAP in Postgres service
-        run: |
-          CONTAINER_ID=$(docker compose -f test/support/db/compose.yaml ps -q db)
-          if [ -z "$CONTAINER_ID" ]; then
-            echo "Postgres service container not found" >&2
-            exit 1
-          fi
-          docker exec "$CONTAINER_ID" bash -ex -c '
-            apt-get update -qq
-            apt-get install -y -qq postgresql-17-pgtap || apt-get install -y -qq postgresql-pgtap
-          '
+        run: test/support/db/install-pgtap.sh
 
       - name: Prepare compatibility database
         run: |

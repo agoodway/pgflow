@@ -48,6 +48,16 @@ defmodule PgFlow.Upstream.HelpersV07Migration do
   def down, do: PgFlow.HelpersMigration.down(version: 6)
 end
 
+defmodule PgFlow.Upstream.HelpersV08Migration do
+  @moduledoc false
+  use Ecto.Migration
+
+  @doc "Installs the cron_schedules table and portable SQL cron helpers."
+  def up, do: PgFlow.HelpersMigration.up(version: 8)
+  @doc "Removes the version 8 cron helper additions."
+  def down, do: PgFlow.HelpersMigration.down(version: 7)
+end
+
 defmodule PgFlow.Upstream.HelpersFullChainMigration do
   @moduledoc false
   use Ecto.Migration

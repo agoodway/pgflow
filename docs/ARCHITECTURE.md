@@ -77,7 +77,8 @@ Jobs compile to a single-step `PgFlow.Flow.Definition` with `flow_type: :job`. W
 
 ### Cron Scheduling
 
-Both flows and jobs support `cron:` for pg_cron scheduling:
+Both flows and jobs support `cron:`. Schedules run through pg_cron, or through
+`PgFlow.Cron.Scheduler` when pg_cron is unavailable:
 
 ```elixir
 @flow queue: :daily_report, cron: [schedule: "0 9 * * *", input: %{"type" => "daily"}]
@@ -95,7 +96,8 @@ PgFlow.Supervisor (rest_for_one)
 |   |-- Worker.Server (job: send_email)
 |   +-- ...
 |-- StalledTaskRecovery
-+-- FlowStarter (GenServer: registers flows/jobs, starts workers, retries transient failures)
+|-- FlowStarter (GenServer: registers flows/jobs, starts workers, retries transient failures)
++-- Cron.Scheduler (only when cron_backend is :auto or :elixir)
 ```
 
 `FlowStarter` is a GenServer child started after WorkerSupervisor is alive. It registers each flow/job module via `FlowRegistry`, starts a `Worker.Server` for each, and (when using `:notify` strategy) enables pgmq notifications and registers workers with `Signal.Notify`.

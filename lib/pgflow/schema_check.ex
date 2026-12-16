@@ -8,15 +8,16 @@ defmodule PgFlow.SchemaCheck do
   Worker startup uses `runtime_checks/1` for the 0.17.2 signatures, absence of
   the legacy claim and compile overloads, field names and types, and the
   helpers version floor before reserving messages. `warnings/2` reports
-  advisory findings about pgmq notify triggers, such as triggers that are not
-  deferred to commit or that have no throttle row, without failing the check.
+  duplicate active cron schedules and pgmq notify trigger issues without
+  failing the check.
   """
 
   alias Ecto.Adapters.SQL
   alias EctoEvolver.Adapters.Postgres
+  alias PgFlow.Cron.Backend
   alias PgFlow.Queries.Pgmq
 
-  @required_tables ~w(flows steps deps runs step_states step_tasks workers)
+  @required_tables ~w(flows steps deps runs step_states step_tasks workers cron_schedules)
   @required_functions ~w(start_flow complete_task fail_task)
 
   @claim_signature "pgflow.start_tasks(text,bigint[],uuid,text,text)"
@@ -143,6 +144,7 @@ defmodule PgFlow.SchemaCheck do
       &check_legacy_compile_absent/1,
       &check_register_worker/1,
       &check_delete_run/1,
+      &check_cron_helpers/1,
       &check_record_layout/1,
       &check_task_statuses/1,
       &check_queue_constraints/1
@@ -158,13 +160,10 @@ defmodule PgFlow.SchemaCheck do
   Runs advisory checks against `repo` and returns one human-readable message
   per finding, or `[]` when nothing needs attention.
 
-  Advisory findings describe state that pgflow repairs at runtime or that
-  only affects notifications, so they do not fail `run/1`. Every check
-  inspects only the `trigger_notify_queue_insert_listeners` triggers on the
-  queues `PgFlow.FlowStarter` enables notify for (each flow's
-  `lower(flow_slug)` queue), so a database used only with the `:polling`
-  signal strategy (no triggers) reports nothing, and neither does a custom
-  step `queue_name` that pgflow never manages. The checks report:
+  Checks for active schedules with the same slug on both cron backends, and for
+  Elixir schedules that stopped running because pg_cron became available.
+  The notification checks inspect only the `trigger_notify_queue_insert_listeners`
+  triggers on flow queues managed by `PgFlow.FlowStarter`. They report:
 
     * a trigger that is not `DEFERRABLE INITIALLY DEFERRED` (`:deferred`
       only), for example after `ALTER EXTENSION pgmq UPDATE` recreated it
@@ -204,7 +203,43 @@ defmodule PgFlow.SchemaCheck do
     do: [(&check_notify_triggers_deferred/1) | warning_checks(:pgmq_default)]
 
   defp warning_checks(:pgmq_default),
-    do: [&check_notify_throttle_rows/1, &check_partitioned_notify_queues/1]
+    do: [
+      &check_notify_throttle_rows/1,
+      &check_partitioned_notify_queues/1,
+      &check_duplicate_schedules/1,
+      &check_stopped_schedules/1
+    ]
+
+  defp check_duplicate_schedules(repo) do
+    case Backend.both_backends_active_slugs(repo) do
+      {:ok, []} ->
+        :ok
+
+      {:ok, slugs} ->
+        {:error,
+         "Active schedules in both pg_cron and Elixir may run twice. " <>
+           "Unschedule one copy of each affected flow: #{Enum.join(slugs, ", ")}"}
+
+      {:error, error} ->
+        {:error, "failed to inspect duplicate cron schedules: #{inspect(error)}"}
+    end
+  end
+
+  # Slugs active on both backends still run, so check_duplicate_schedules/1 covers them.
+  defp check_stopped_schedules(repo) do
+    with {:ok, :pg_cron} <- Backend.probe(repo),
+         {:ok, elixir} <- Backend.elixir_active_slugs(repo),
+         {:ok, both} <- Backend.both_backends_active_slugs(repo),
+         [_ | _] = stopped <- elixir -- both do
+      {:error,
+       "Elixir schedules do not run while pg_cron is selected, which is the default when it " <>
+         "is available. Schedule these flows on pg_cron or set cron_backend: :elixir: " <>
+         Enum.join(stopped, ", ")}
+    else
+      {:error, error} -> {:error, "failed to inspect Elixir schedules: #{inspect(error)}"}
+      _ -> :ok
+    end
+  end
 
   # pgmq creates the notify trigger INITIALLY IMMEDIATE; pgflow recreates it
   # INITIALLY DEFERRED on each flow queue when a worker boots in :notify mode.
@@ -465,6 +500,19 @@ defmodule PgFlow.SchemaCheck do
         {:error,
          "pgflow helpers version #{version} is below required version #{expected}; " <>
            "generate a new upgrade wrapper with `mix pgflow.setup --upgrade`"}
+    end
+  end
+
+  defp check_cron_helpers(repo) do
+    signatures = [
+      "pgflow.pg_cron_available()",
+      "pgflow.schedule_cron(text,text,jsonb,text,text)",
+      "pgflow.unschedule_cron(text,text)"
+    ]
+
+    case Enum.reject(signatures, &function_exists?(repo, &1)) do
+      [] -> :ok
+      missing -> {:error, "missing cron helpers: #{Enum.join(missing, ", ")}"}
     end
   end
 

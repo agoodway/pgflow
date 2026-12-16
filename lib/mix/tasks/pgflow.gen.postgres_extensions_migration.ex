@@ -24,8 +24,8 @@ defmodule Mix.Tasks.Pgflow.Gen.PostgresExtensionsMigration do
       to the first entry in `config :my_app, ecto_repos: [...]`.
 
     * `--no-cron` - Skip `pg_cron`. Use on managed Postgres hosts that
-      don't permit it. Default: `pg_cron` is included (pgflow schedules
-      cron-based flows via pg_cron).
+      don't permit it. With helpers V08, PgFlow automatically runs recurring
+      schedules in Elixir when `pg_cron` is unavailable.
 
   ## pgmq note
 
@@ -106,7 +106,7 @@ defmodule Mix.Tasks.Pgflow.Gen.PostgresExtensionsMigration do
       if cron? do
         "  - pg_cron    — scheduled flow/job support"
       else
-        "  (pg_cron skipped — regenerate without `--no-cron` if your host supports it)"
+        "  (pg_cron skipped — PgFlow can run recurring schedules in Elixir with helpers V08)"
       end
 
     cron_setup_note =

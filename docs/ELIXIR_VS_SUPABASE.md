@@ -348,7 +348,7 @@ pgmq compatibility notes:
 | Per-worker concurrency      | Yes                       | Yes                             | `maxConcurrent` / `max_concurrency` + `worker_options`                                       |
 | Runtime worker scaling      | No                        | Yes                             | `PgFlow.scale_worker/2`, local node, resets on restart                                       |
 | Jobs DSL                    | No                        | Yes                             | `use PgFlow.Job` with `perform` block                                                        |
-| Cron scheduling             | No                        | Yes                             | `cron: [schedule: "@hourly"]` via pg_cron                                                    |
+| Cron scheduling             | No                        | Yes                             | `cron: [schedule: "@hourly"]` via pg_cron or the Elixir scheduler                            |
 | Dashboard                   | No                        | Yes                             | LiveView: flows, jobs, crons, runs, workers                                                  |
 | Sync flow execution         | Via client                | Yes                             | `PgFlow.Client.start_flow_sync/3`                                                            |
 | Telemetry events            | No                        | Yes                             | 12 events across flow/step/task/worker                                                       |

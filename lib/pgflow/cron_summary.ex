@@ -3,7 +3,7 @@ defmodule PgFlow.CronSummary do
   Typed operational statistics and schedule data for a PgFlow cron definition.
 
   `last_run_at` is the completion time of the definition's most recent PgFlow run.
-  `next_run_at` is the next scheduled instant in UTC.
+  `next_run_at` is the next matching instant in UTC for either backend.
   """
 
   @fields [

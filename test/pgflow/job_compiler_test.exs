@@ -76,7 +76,7 @@ defmodule PgFlow.JobCompilerTest do
       assert update_sql =~ "flow_slug = 'compiler_test_job'"
     end
 
-    test "includes cron SQL for job with cron option" do
+    test "includes portable cron SQL for job with cron option" do
       defmodule CronTestJob do
         use PgFlow.Job
 
@@ -94,13 +94,44 @@ defmodule PgFlow.JobCompilerTest do
       assert length(sql_statements) == 4
 
       cron_sql = Enum.at(sql_statements, 2)
-      assert cron_sql =~ "cron.schedule"
-      assert cron_sql =~ "'pgflow:cron_test_job'"
-      assert cron_sql =~ "'*/10 * * * *'"
-      assert cron_sql =~ ~s("scheduled":true)
+
+      assert cron_sql ==
+               "SELECT pgflow.schedule_cron('cron_test_job', '*/10 * * * *', '{\"scheduled\":true}'::jsonb, 'Etc/UTC', 'auto')"
 
       update_sql = List.last(sql_statements)
       assert update_sql =~ "flow_type = 'job'"
+    end
+
+    test "compile/2 forwards cron_backend and cron_timezone to FlowCompiler" do
+      defmodule CronBackendTestJob do
+        use PgFlow.Job
+
+        @job slug: :cron_backend_test_job, cron: [schedule: "*/10 * * * *"]
+
+        perform do
+          fn _input, _ctx -> :ok end
+        end
+      end
+
+      definition = CronBackendTestJob.__pgflow_definition__()
+
+      elixir_statements =
+        JobCompiler.compile(definition,
+          cron_backend: :elixir,
+          cron_timezone: "America/New_York"
+        )
+
+      assert Enum.at(elixir_statements, 2) ==
+               "SELECT pgflow.schedule_cron('cron_backend_test_job', '*/10 * * * *', '{}'::jsonb, 'America/New_York', 'elixir')"
+
+      assert List.last(elixir_statements) =~ "flow_type = 'job'"
+
+      pg_cron_statements = JobCompiler.compile(definition, cron_backend: :pg_cron)
+
+      assert Enum.at(pg_cron_statements, 2) ==
+               "SELECT cron.schedule('pgflow:cron_backend_test_job', '*/10 * * * *', $$SELECT pgflow.start_flow('cron_backend_test_job', '{}'::jsonb)$$)"
+
+      assert List.last(pg_cron_statements) =~ "flow_type = 'job'"
     end
 
     test "compile/2 omits cron SQL while retaining the job type update" do
@@ -118,11 +149,12 @@ defmodule PgFlow.JobCompilerTest do
       sql_statements = JobCompiler.compile(definition, include_cron?: false)
 
       assert length(sql_statements) == 3
+      refute Enum.any?(sql_statements, &(&1 =~ "pgflow.schedule_cron"))
       refute Enum.any?(sql_statements, &(&1 =~ "cron.schedule"))
       assert List.last(sql_statements) =~ "flow_type = 'job'"
     end
 
-    test "compile/2 propagates include_cron? validation" do
+    test "compile/2 propagates cron option validation" do
       definition = %Definition{
         slug: :invalid_cron_option_job,
         module: TestJob,
@@ -133,6 +165,14 @@ defmodule PgFlow.JobCompilerTest do
 
       assert_raise ArgumentError, ~r/include_cron\? must be a boolean/, fn ->
         JobCompiler.compile(definition, include_cron?: "false")
+      end
+
+      assert_raise ArgumentError, ~r/cron_backend must be one of/, fn ->
+        JobCompiler.compile(definition, cron_backend: :bogus)
+      end
+
+      assert_raise ArgumentError, ~r/cron_timezone must be a non-empty string/, fn ->
+        JobCompiler.compile(definition, cron_timezone: "")
       end
     end
 
@@ -150,12 +190,18 @@ defmodule PgFlow.JobCompilerTest do
       assert JobCompiler.has_cron?(HasCronTestJob)
     end
 
-    test "cron_unschedule_sql/1 delegates to FlowCompiler" do
+    test "cron_unschedule_sql/1 and /2 delegate to FlowCompiler" do
       slug = :"owner's_job"
 
       assert JobCompiler.cron_unschedule_sql(slug) == FlowCompiler.cron_unschedule_sql(slug)
 
       assert JobCompiler.cron_unschedule_sql(slug) ==
+               "SELECT pgflow.unschedule_cron('owner''s_job', 'auto')"
+
+      assert JobCompiler.cron_unschedule_sql(slug, cron_backend: :elixir) ==
+               "SELECT pgflow.unschedule_cron('owner''s_job', 'elixir')"
+
+      assert JobCompiler.cron_unschedule_sql(slug, cron_backend: :pg_cron) ==
                "SELECT cron.unschedule(jobid) FROM cron.job WHERE jobname = 'pgflow:owner''s_job' AND username = CURRENT_USER"
     end
   end

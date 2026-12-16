@@ -6,6 +6,10 @@ pgflow 0.17.2 contract (`baa9e43f5f9122133deacbc3e8ffc80e284b4f50`), so an
 Elixir 0.7.0 worker and a TypeScript 0.17.x worker can share one database in
 flow mode.
 
+> This guide describes 0.7.0, which bundled helpers V07. 0.8.0 and later bundle
+> helpers V08, so generated wrappers are named `helpers_v08` and pinned to
+> `up(version: 8)`. The procedure is otherwise the same.
+
 **There is no expand/contract path.** The upgrade is one transaction. Stop
 workers first.
 

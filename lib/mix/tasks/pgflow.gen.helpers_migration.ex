@@ -22,11 +22,14 @@ defmodule Mix.Tasks.Pgflow.Gen.HelpersMigration do
     * `get_flow_input(uuid)` - Get flow run input data
     * `flow_exists(text)` - Check if flow exists
     * `get_step_output(uuid, text)` - Get step output
+    * `pg_cron_available()` - Check whether the current role can use pg_cron
 
   ### Write Functions
     * `register_worker(uuid, text, text, text)` - Register or heartbeat a worker
     * `mark_worker_stopped(uuid)` - Mark worker as stopped
     * `recover_stalled_tasks(double precision)` - Recover stalled tasks
+    * `schedule_cron(text, text, jsonb, text, text)` - Register a recurring schedule
+    * `unschedule_cron(text, text)` - Remove a recurring schedule
 
   ## Requirements
 

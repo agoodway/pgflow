@@ -24,6 +24,13 @@ BEGIN
     NULL;
   END;
 
+  -- Clear Elixir cron fallback schedules when helpers V08+ is installed.
+  BEGIN
+    DELETE FROM pgflow.cron_schedules;
+  EXCEPTION WHEN undefined_table THEN
+    NULL;
+  END;
+
   -- Also clear the realtime.messages table if it exists
   BEGIN
     DELETE FROM realtime.messages;

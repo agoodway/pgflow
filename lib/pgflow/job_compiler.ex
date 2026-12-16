@@ -29,10 +29,18 @@ defmodule PgFlow.JobCompiler do
   @doc """
   Compiles a job definition into a list of SQL statements.
 
-  Returns the same SQL as `FlowCompiler.compile/1` plus an additional UPDATE
-  to mark the flow as a job in the database. Pass `include_cron?: false` to
-  omit compiler-generated pg_cron scheduling SQL while retaining the job type
-  update.
+  Returns the same SQL as `FlowCompiler.compile/2` plus an additional UPDATE
+  to mark the flow as a job in the database.
+
+  ## Options
+
+    * `:include_cron?` - Include compiler-generated cron scheduling SQL.
+      Defaults to `true`.
+    * `:cron_backend` - Cron backend target (`:auto`, `:pg_cron`, or `:elixir`).
+      Defaults to `:auto`.
+    * `:cron_timezone` - Non-empty IANA timezone name passed to `pgflow.schedule_cron/5`
+      when `:cron_backend` is `:auto` or `:elixir`. Defaults to `"Etc/UTC"`.
+
   """
   @spec compile(Definition.t(), keyword()) :: [String.t()]
   def compile(%Definition{} = definition, opts \\ []) do
@@ -52,10 +60,10 @@ defmodule PgFlow.JobCompiler do
   defdelegate has_cron?(module), to: FlowCompiler
 
   @doc """
-  Delegates to `FlowCompiler.cron_unschedule_sql/1` for generating unschedule SQL.
+  Delegates to `FlowCompiler.cron_unschedule_sql/2` for generating unschedule SQL.
   """
-  @spec cron_unschedule_sql(atom()) :: String.t()
-  defdelegate cron_unschedule_sql(slug), to: FlowCompiler
+  @spec cron_unschedule_sql(atom(), keyword()) :: String.t()
+  defdelegate cron_unschedule_sql(slug, opts \\ []), to: FlowCompiler
 
   defp escape(str) when is_binary(str) do
     String.replace(str, "'", "''")

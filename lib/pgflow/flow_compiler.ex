@@ -16,6 +16,8 @@ defmodule PgFlow.FlowCompiler do
   For each flow, the compiler generates:
   1. A `SELECT pgflow.create_flow(...)` call to create the flow record and PGMQ queue
   2. A `SELECT pgflow.add_step(...)` call for each step in the flow
+  3. For scheduled flows, a `SELECT pgflow.schedule_cron(...)` call by default
+     (or `SELECT cron.schedule(...)` when `cron_backend: :pg_cron` is specified)
 
   ## Example
 
@@ -33,6 +35,10 @@ defmodule PgFlow.FlowCompiler do
 
   alias PgFlow.Flow.{Definition, Step}
 
+  @cron_backends [:auto, :pg_cron, :elixir]
+
+  @type cron_backend :: :auto | :pg_cron | :elixir
+
   @doc """
   Compiles a flow definition into a list of SQL statements.
 
@@ -45,8 +51,12 @@ defmodule PgFlow.FlowCompiler do
 
   ## Options
 
-    * `:include_cron?` - Include compiler-generated pg_cron scheduling SQL.
+    * `:include_cron?` - Include compiler-generated cron scheduling SQL.
       Defaults to `true`.
+    * `:cron_backend` - Cron backend target (`:auto`, `:pg_cron`, or `:elixir`).
+      Defaults to `:auto`, which emits portable `SELECT pgflow.schedule_cron(...)` SQL.
+    * `:cron_timezone` - Non-empty IANA timezone name passed to `pgflow.schedule_cron/5`
+      when `:cron_backend` is `:auto` or `:elixir`. Defaults to `"Etc/UTC"`.
 
   ## Returns
 
@@ -76,8 +86,17 @@ defmodule PgFlow.FlowCompiler do
     flow_sql = create_flow_sql(definition)
     step_sqls = Enum.map(definition.steps, &add_step_sql(definition.slug, &1))
     base_sql = [flow_sql | step_sqls]
-    opts = Keyword.validate!(opts, include_cron?: true)
+
+    opts =
+      Keyword.validate!(opts,
+        include_cron?: true,
+        cron_backend: :auto,
+        cron_timezone: "Etc/UTC"
+      )
+
     include_cron? = opts |> Keyword.fetch!(:include_cron?) |> validate_include_cron!()
+    cron_backend = opts |> Keyword.fetch!(:cron_backend) |> validate_cron_backend!()
+    cron_timezone = opts |> Keyword.fetch!(:cron_timezone) |> validate_cron_timezone!()
 
     case {include_cron?, get_cron_expression(definition.module)} do
       {false, _cron_expression} ->
@@ -88,7 +107,16 @@ defmodule PgFlow.FlowCompiler do
 
       {true, cron_expression} ->
         cron_input = get_cron_input(definition.module)
-        cron_sql = cron_schedule_sql(definition.slug, cron_expression, cron_input)
+
+        cron_sql =
+          cron_schedule_sql(
+            definition.slug,
+            cron_expression,
+            cron_input,
+            cron_backend: cron_backend,
+            cron_timezone: cron_timezone
+          )
+
         base_sql ++ [cron_sql]
     end
   end
@@ -99,6 +127,24 @@ defmodule PgFlow.FlowCompiler do
     raise ArgumentError,
           "include_cron? must be a boolean, got: #{inspect(include_cron?)}"
   end
+
+  defp validate_cron_backend!(backend) when backend in @cron_backends, do: backend
+
+  defp validate_cron_backend!(backend) do
+    raise ArgumentError,
+          "cron_backend must be one of #{inspect(@cron_backends)}, got: #{inspect(backend)}"
+  end
+
+  defp validate_cron_timezone!(timezone) do
+    if valid_cron_timezone?(timezone) do
+      timezone
+    else
+      raise ArgumentError,
+            "cron_timezone must be a non-empty string, got: #{inspect(timezone)}"
+    end
+  end
+
+  defp valid_cron_timezone?(timezone), do: is_binary(timezone) and String.trim(timezone) != ""
 
   @doc """
   Generates the SQL to create a flow.
@@ -210,50 +256,96 @@ defmodule PgFlow.FlowCompiler do
   # Cron scheduling helpers
 
   @doc """
-  Generates the SQL to schedule a flow/job with pg_cron.
+  Generates the SQL to schedule a flow/job cron entry.
+
+  By default (`cron_backend: :auto`) and for `cron_backend: :elixir`, this emits
+  a portable `SELECT pgflow.schedule_cron(...)` call installed by Helpers V08.
+  When `cron_backend: :pg_cron` is explicitly selected, it emits the legacy
+  `SELECT cron.schedule(...)` statement directly.
 
   ## Parameters
 
     * `slug` - The flow/job slug atom
-    * `expression` - The cron expression string (e.g., "0 * * * *")
+    * `expression` - The cron expression string (e.g., `"0 * * * *"`)
     * `input` - The input map to pass to the flow/job
+    * `opts` - Keyword list of options
+
+  ## Options
+
+    * `:cron_backend` - Cron backend target (`:auto`, `:pg_cron`, or `:elixir`).
+      Defaults to `:auto`.
+    * `:cron_timezone` - Non-empty IANA timezone name used for `:auto` and `:elixir`.
+      Defaults to `"Etc/UTC"`.
 
   ## Returns
 
     * A SQL string for scheduling the cron job
 
   """
-  @spec cron_schedule_sql(atom(), String.t(), map()) :: String.t()
-  def cron_schedule_sql(slug, expression, input) do
+  @spec cron_schedule_sql(atom(), String.t(), map(), keyword()) :: String.t()
+  def cron_schedule_sql(slug, expression, input, opts \\ []) do
+    opts = Keyword.validate!(opts, cron_backend: :auto, cron_timezone: "Etc/UTC")
+    cron_backend = opts |> Keyword.fetch!(:cron_backend) |> validate_cron_backend!()
+    cron_timezone = opts |> Keyword.fetch!(:cron_timezone) |> validate_cron_timezone!()
+
     flow_slug = Atom.to_string(slug)
-    job_name = "pgflow:#{flow_slug}"
     json_input = Jason.encode!(input)
 
-    "SELECT cron.schedule('#{escape(job_name)}', '#{escape(expression)}', $$SELECT pgflow.start_flow('#{escape(flow_slug)}', '#{escape(json_input)}'::jsonb)$$)"
+    case cron_backend do
+      :pg_cron ->
+        job_name = "pgflow:#{flow_slug}"
+
+        command =
+          "SELECT pgflow.start_flow('#{escape(flow_slug)}', '#{escape(json_input)}'::jsonb)"
+
+        quoted_command =
+          if String.contains?(command, "$$"), do: "'#{escape(command)}'", else: "$$#{command}$$"
+
+        "SELECT cron.schedule('#{escape(job_name)}', '#{escape(expression)}', #{quoted_command})"
+
+      backend when backend in [:auto, :elixir] ->
+        "SELECT pgflow.schedule_cron('#{escape(flow_slug)}', '#{escape(expression)}', '#{escape(json_input)}'::jsonb, '#{escape(cron_timezone)}', '#{backend}')"
+    end
   end
 
   @doc """
-  Generates idempotent SQL to unschedule a flow/job from pg_cron.
+  Generates idempotent SQL to unschedule a flow/job cron entry.
 
-  The generated statement only targets a matching schedule owned by the
-  current PostgreSQL user. It succeeds without changing anything when that
-  schedule is absent or owned by another user.
+  By default (`cron_backend: :auto`) and for `cron_backend: :elixir`, this emits
+  `SELECT pgflow.unschedule_cron(...)`. When `cron_backend: :pg_cron` is explicitly
+  selected, it emits an owner-scoped `SELECT cron.unschedule(jobid) FROM cron.job ...`
+  statement that only targets a matching schedule owned by the current PostgreSQL user.
 
   ## Parameters
 
     * `slug` - The flow/job slug atom
+    * `opts` - Keyword list of options
+
+  ## Options
+
+    * `:cron_backend` - Cron backend target (`:auto`, `:pg_cron`, or `:elixir`).
+      Defaults to `:auto`.
 
   ## Returns
 
     * A SQL string for unscheduling the cron job
 
   """
-  @spec cron_unschedule_sql(atom()) :: String.t()
-  def cron_unschedule_sql(slug) do
+  @spec cron_unschedule_sql(atom(), keyword()) :: String.t()
+  def cron_unschedule_sql(slug, opts \\ []) do
+    opts = Keyword.validate!(opts, cron_backend: :auto)
+    cron_backend = opts |> Keyword.fetch!(:cron_backend) |> validate_cron_backend!()
     flow_slug = Atom.to_string(slug)
-    job_name = "pgflow:#{flow_slug}"
 
-    "SELECT cron.unschedule(jobid) FROM cron.job WHERE jobname = '#{escape(job_name)}' AND username = CURRENT_USER"
+    case cron_backend do
+      :pg_cron ->
+        job_name = "pgflow:#{flow_slug}"
+
+        "SELECT cron.unschedule(jobid) FROM cron.job WHERE jobname = '#{escape(job_name)}' AND username = CURRENT_USER"
+
+      backend when backend in [:auto, :elixir] ->
+        "SELECT pgflow.unschedule_cron('#{escape(flow_slug)}', '#{backend}')"
+    end
   end
 
   @doc """
@@ -273,7 +365,35 @@ defmodule PgFlow.FlowCompiler do
     get_cron_expression(module) != nil
   end
 
-  # Private helpers for getting cron config from module
+  @doc false
+  @spec parse_cron_opts(keyword()) ::
+          {:ok, [cron_backend: cron_backend(), cron_timezone: String.t()]} | {:error, String.t()}
+  def parse_cron_opts(opts) when is_list(opts) do
+    with {:ok, cron_backend} <- parse_cron_backend(Keyword.get(opts, :cron_backend, "auto")),
+         {:ok, cron_timezone} <- parse_cron_timezone(Keyword.get(opts, :cron_timezone, "Etc/UTC")) do
+      {:ok, [cron_backend: cron_backend, cron_timezone: cron_timezone]}
+    end
+  end
+
+  # Private helpers for getting cron config from module and CLI options
+
+  defp parse_cron_backend("auto"), do: {:ok, :auto}
+  defp parse_cron_backend("pg_cron"), do: {:ok, :pg_cron}
+  defp parse_cron_backend("elixir"), do: {:ok, :elixir}
+
+  defp parse_cron_backend(other) do
+    {:error,
+     "Invalid --cron-backend value: #{inspect(other)}. Expected one of: auto, pg_cron, elixir."}
+  end
+
+  defp parse_cron_timezone(timezone) do
+    if valid_cron_timezone?(timezone) do
+      {:ok, timezone}
+    else
+      {:error,
+       "Invalid --cron-timezone value: #{inspect(timezone)}. Expected a non-empty string."}
+    end
+  end
 
   defp get_cron_expression(module) do
     if function_exported?(module, :__pgflow_cron_expression__, 0) do

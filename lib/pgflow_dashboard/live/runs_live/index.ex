@@ -157,7 +157,13 @@ if Code.ensure_loaded?(Phoenix.LiveView) and Code.ensure_loaded?(LiveFilter) do
     defp load_flows_and_jobs(socket) do
       {:ok, flows} = Definitions.list_flows(socket.assigns.repo)
       {:ok, jobs} = Definitions.list_jobs(socket.assigns.repo)
-      {:ok, crons} = Definitions.list_crons(socket.assigns.repo)
+
+      # Crons only fill in a filter, so the page still works when they cannot be read.
+      crons =
+        case Definitions.list_crons(socket.assigns.repo) do
+          {:ok, crons} -> crons
+          {:error, _} -> []
+        end
 
       socket
       |> assign(:flows, flows)

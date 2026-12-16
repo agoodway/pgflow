@@ -15,10 +15,12 @@ defmodule PgFlow.Test.UpstreamUpgrade do
     core_v03: {9_000_000_203, PgFlow.Upstream.CoreV03Migration},
     helpers_v05: {9_000_000_105, PgFlow.Upstream.HelpersUpgradeMigration},
     helpers_v06: {9_000_000_106, PgFlow.Upstream.HelpersV06Migration},
-    helpers_v07: {9_000_000_207, PgFlow.Upstream.HelpersV07Migration}
+    helpers_v07: {9_000_000_207, PgFlow.Upstream.HelpersV07Migration},
+    helpers_v08: {9_000_000_208, PgFlow.Upstream.HelpersV08Migration}
   }
 
-  @type step :: :core_v02 | :core_v03 | :helpers_v05 | :helpers_v06 | :helpers_v07
+  @type step ::
+          :core_v02 | :core_v03 | :helpers_v05 | :helpers_v06 | :helpers_v07 | :helpers_v08
 
   @doc """
   Sets up an upstream fixture database (`UpstreamFixture.setup!/1` with
