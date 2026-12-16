@@ -2,9 +2,22 @@ defmodule PgFlow.Cron.Expression do
   @moduledoc """
   Cron expression parsing and timezone-aware next-run calculation.
 
-  Centralizes `:crontab` next-run logic shared between `PgFlow.Definitions` and
-  `PgFlow.Cron.Scheduler`. Always returns a UTC `DateTime` strictly after the
-  reference timestamp `now`, and handles DST gaps and ambiguities explicitly.
+  Centralizes `:crontab` parsing and next-run logic for the flow DSL,
+  `PgFlow.Definitions`, `PgFlow.Cron.Scheduler`, and the dashboard. Always returns
+  a UTC `DateTime` strictly after the reference timestamp `now`.
+
+  `:crontab` differs from pg_cron in ways that would run the same expression on
+  different days. This module evaluates expressions the way pg_cron does:
+
+    * When day-of-month and weekday are both restricted, either one matches.
+    * `*/n` counts from the first value of the field, so `*/3` months are
+      January, April, July and October.
+
+  ## Daylight saving time
+
+  Schedules whose minute or hour starts with `*` follow elapsed time, so they keep
+  running through a repeated hour. Schedules with a fixed time run once per day: a
+  skipped time runs right after the gap, and a repeated time runs on its first pass.
   """
 
   alias Crontab.CronExpression
@@ -15,6 +28,7 @@ defmodule PgFlow.Cron.Expression do
           :invalid_expression
           | :reboot_unsupported
           | :invalid_timezone
+          | :utc_only_time_zone_database
           | :no_next_run
 
   @doc """
@@ -41,9 +55,8 @@ defmodule PgFlow.Cron.Expression do
   Computes the next UTC run time strictly after `now` for `expression` in `time_zone`.
 
   Evaluates the cron expression in wall-clock time for `time_zone` using the
-  configured `Calendar.get_time_zone_database/0`, resolves DST gaps to the first
-  valid instant after the gap and ambiguous wall times to the earliest occurrence
-  strictly after `now`, and converts the result back to `"Etc/UTC"`.
+  configured `Calendar.get_time_zone_database/0` and converts the result back to
+  `"Etc/UTC"`. See the module documentation for daylight saving behavior.
 
   ## Returns
 
@@ -51,6 +64,8 @@ defmodule PgFlow.Cron.Expression do
     * `{:error, :invalid_expression}` - `expression` is `nil` or cannot be parsed
     * `{:error, :reboot_unsupported}` - `expression` is `"@reboot"`
     * `{:error, :invalid_timezone}` - `time_zone` is invalid or cannot be resolved
+    * `{:error, :utc_only_time_zone_database}` - `time_zone` is not UTC and the host
+      application has no `:time_zone_database` configured
     * `{:error, :no_next_run}` - Valid expression with no future matching instant
 
   ## Examples
@@ -78,10 +93,13 @@ defmodule PgFlow.Cron.Expression do
     normalized_tz = normalize_time_zone(time_zone)
     tz_db = Calendar.get_time_zone_database()
 
-    with {:ok, cron_expr} <- parse_expression(expression),
+    with {:ok, cron_expr} <- parse(expression),
+         :ok <- reject_reboot(cron_expr),
          {:ok, local_now} <- shift_zone(now, normalized_tz, tz_db) do
-      start_naive = strict_after_naive(local_now, cron_expr.extended)
-      find_strict_next_run(cron_expr, start_naive, normalized_tz, tz_db, now)
+      cron_expr
+      |> day_alternatives()
+      |> Enum.map(&next_run(&1, local_now, tz_db, now))
+      |> earliest()
     end
   end
 
@@ -108,18 +126,130 @@ defmodule PgFlow.Cron.Expression do
     end
   end
 
-  defp parse_expression(expression) do
-    case CronParser.parse(expression) do
-      {:ok, %CronExpression{reboot: true}} -> {:error, :reboot_unsupported}
-      {:ok, %CronExpression{} = cron_expr} -> {:ok, cron_expr}
-      {:error, _reason} -> {:error, :invalid_expression}
+  @doc """
+  Parses `expression`, returning an error for anything that cannot be evaluated.
+
+  Accepts five fields of numbers, names, ranges, lists and steps, an optional year,
+  and `@` macros. Rejects the `L`, `W` and `#` extensions, which pg_cron does not
+  support.
+
+  ## Examples
+
+      iex> {:ok, %Crontab.CronExpression{minute: [0]}} = PgFlow.Cron.Expression.parse("0 * * * *")
+
+      iex> PgFlow.Cron.Expression.parse("0 0 L * *")
+      {:error, :invalid_expression}
+  """
+  @spec parse(term()) :: {:ok, CronExpression.t()} | {:error, :invalid_expression}
+  def parse(expression) when is_binary(expression) do
+    fields = String.split(expression)
+
+    with true <- supported_syntax?(fields),
+         {:ok, %CronExpression{} = cron_expr} <- fields |> Enum.join(" ") |> CronParser.parse() do
+      {:ok, cron_expr}
+    else
+      _ -> {:error, :invalid_expression}
+    end
+  end
+
+  def parse(_expression), do: {:error, :invalid_expression}
+
+  # `:crontab` raises or loops forever on some of its own extensions, such as `L/2`
+  # and `0L`. Only let through numbers, three-letter names, ranges, lists and steps.
+  defp supported_syntax?(["@" <> _]), do: true
+
+  defp supported_syntax?(fields) when length(fields) in [5, 6] do
+    Enum.all?(fields, fn field ->
+      field
+      |> String.split(",")
+      |> Enum.all?(&(&1 =~ ~r/\A(\*|(\d+|[a-z]{3})(-(\d+|[a-z]{3}))?)(\/\d+)?\z/i))
+    end)
+  end
+
+  defp supported_syntax?(_fields), do: false
+
+  defp reject_reboot(%CronExpression{reboot: true}), do: {:error, :reboot_unsupported}
+  defp reject_reboot(%CronExpression{}), do: :ok
+
+  # `:crontab` requires both day fields to match. pg_cron accepts either one unless
+  # a field starts with `*`, which is the earlier result of two expressions.
+  defp day_alternatives(%CronExpression{day: day, weekday: weekday} = cron_expr) do
+    cron_expr = %{
+      cron_expr
+      | day: Enum.map(day, &step_from(&1, 1, 31)),
+        month: Enum.map(cron_expr.month, &step_from(&1, 1, 12)),
+        weekday: Enum.flat_map(weekday, &expand_weekday_step/1)
+    }
+
+    if starred?(day) or starred?(weekday) do
+      [cron_expr]
+    else
+      [%{cron_expr | weekday: [:*]}, %{cron_expr | day: [:*]}]
+    end
+  end
+
+  # `:crontab` evaluates `*/n` as multiples of n, even in fields that start at 1.
+  defp step_from({:/, :*, step}, first, last), do: {:/, {:-, first, last}, step}
+  defp step_from(value, _first, _last), do: value
+
+  # `:crontab` never matches Sunday as 0 in a step, so list the days instead.
+  defp expand_weekday_step({:/, :*, step}), do: Enum.take_every(0..6, step)
+
+  defp expand_weekday_step({:/, {:-, first, last}, step}) when first <= last,
+    do: Enum.take_every(first..last, step)
+
+  defp expand_weekday_step(value), do: [value]
+
+  defp starred?([:* | _]), do: true
+  defp starred?([{:/, :*, _step} | _]), do: true
+  defp starred?(_values), do: false
+
+  defp earliest(results) do
+    case for {:ok, next_run} <- results, do: next_run do
+      [] -> hd(results)
+      next_runs -> {:ok, Enum.min(next_runs, DateTime)}
     end
   end
 
   defp shift_zone(datetime, time_zone, tz_db) do
     case DateTime.shift_zone(datetime, time_zone, tz_db) do
       {:ok, shifted} -> {:ok, shifted}
+      {:error, :utc_only_time_zone_database} = error -> error
       {:error, _reason} -> {:error, :invalid_timezone}
+    end
+  end
+
+  defp next_run(cron_expr, local_now, tz_db, now) do
+    elapsed? = starred?(cron_expr.minute) or starred?(cron_expr.hour)
+    search_naive = strict_after_naive(local_now, cron_expr.extended)
+
+    next =
+      find_strict_next_run(cron_expr, search_naive, elapsed?, local_now.time_zone, tz_db, now)
+
+    case elapsed? && repeated_pass_length(local_now, tz_db) do
+      length when is_integer(length) ->
+        # Wall time is about to jump back, so also search the pass still to come.
+        repeat_naive = NaiveDateTime.add(search_naive, -length, :second)
+
+        earliest([
+          next,
+          find_strict_next_run(cron_expr, repeat_naive, true, local_now.time_zone, tz_db, now)
+        ])
+
+      _ ->
+        next
+    end
+  end
+
+  # Seconds until the same wall time occurs again, when `local_now` is in the first
+  # pass of a repeated period.
+  defp repeated_pass_length(local_now, tz_db) do
+    case local_now |> DateTime.to_naive() |> DateTime.from_naive(local_now.time_zone, tz_db) do
+      {:ambiguous, first, second} ->
+        if DateTime.compare(first, local_now) == :eq, do: DateTime.diff(second, first)
+
+      _ ->
+        nil
     end
   end
 
@@ -137,15 +267,16 @@ defmodule PgFlow.Cron.Expression do
     |> NaiveDateTime.add(60, :second)
   end
 
-  defp find_strict_next_run(cron_expr, search_naive, time_zone, tz_db, now) do
+  defp find_strict_next_run(cron_expr, search_naive, elapsed?, time_zone, tz_db, now) do
     with {:ok, candidate_naive} <- next_naive_run(cron_expr, search_naive),
-         {:ok, local_dt} <- resolve_local_datetime(candidate_naive, time_zone, tz_db, now),
+         {:ok, local_dt} <-
+           resolve_local_datetime(candidate_naive, elapsed?, time_zone, tz_db, now),
          {:ok, utc_dt} <- shift_zone(local_dt, "Etc/UTC", tz_db) do
       if DateTime.compare(utc_dt, now) == :gt do
         {:ok, utc_dt}
       else
         next_search = advance_naive(candidate_naive, cron_expr.extended)
-        find_strict_next_run(cron_expr, next_search, time_zone, tz_db, now)
+        find_strict_next_run(cron_expr, next_search, elapsed?, time_zone, tz_db, now)
       end
     end
   end
@@ -157,16 +288,18 @@ defmodule PgFlow.Cron.Expression do
     end
   end
 
-  defp resolve_local_datetime(naive_dt, time_zone, tz_db, now) do
+  # Returning `now` makes the caller move on to the next candidate.
+  defp resolve_local_datetime(naive_dt, elapsed?, time_zone, tz_db, now) do
     case DateTime.from_naive(naive_dt, time_zone, tz_db) do
       {:ok, dt} ->
         {:ok, dt}
 
       {:ambiguous, first, second} ->
-        if DateTime.compare(first, now) == :gt, do: {:ok, first}, else: {:ok, second}
+        # A fixed time only runs on the first pass, so a late sweep cannot repeat it.
+        if elapsed? and DateTime.compare(first, now) != :gt, do: {:ok, second}, else: {:ok, first}
 
       {:gap, _just_before, just_after} ->
-        {:ok, just_after}
+        if elapsed?, do: {:ok, now}, else: {:ok, just_after}
 
       {:error, _reason} ->
         {:error, :invalid_timezone}

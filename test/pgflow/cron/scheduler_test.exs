@@ -1,10 +1,11 @@
 defmodule PgFlow.Cron.SchedulerTest do
   use ExUnit.Case
 
+  import ExUnit.CaptureLog
   import PgFlow.IntegrationCase, only: [create_simple_flow: 2]
 
   alias Ecto.Adapters.SQL.Sandbox
-  alias PgFlow.Cron.{Backend, Scheduler}
+  alias PgFlow.Cron.{Backend, Scheduler, Sweep}
   alias PgFlow.TestRepo
 
   @moduletag :integration
@@ -105,18 +106,41 @@ defmodule PgFlow.Cron.SchedulerTest do
     test "rollback undoes both starting and advancing the run" do
       due()
 
-      TestRepo.query!(
-        "ALTER TABLE pgflow.cron_schedules ADD CONSTRAINT no_run CHECK(last_run_id IS NULL)"
-      )
-
-      try do
+      rejecting("sched", fn ->
         assert {:error, %Postgrex.Error{}} = Scheduler.run_due(TestRepo, now: @now)
         assert runs() == []
-      after
-        TestRepo.query!("ALTER TABLE pgflow.cron_schedules DROP CONSTRAINT no_run")
-      end
+      end)
 
       assert {:ok, %{triggered: 1}} = Scheduler.run_due(TestRepo, now: @now)
+    end
+
+    test "a failing row does not block others and only its error code is reported" do
+      due("a")
+      due("b")
+      ref = :telemetry_test.attach_event_handlers(self(), [[:pgflow, :cron, :error]])
+
+      rejecting("a", fn ->
+        assert {:error, %Postgrex.Error{}} = Scheduler.run_due(TestRepo, now: @now)
+        assert [["b"]] = TestRepo.query!("SELECT flow_slug FROM pgflow.runs").rows
+      end)
+
+      assert_received {[:pgflow, :cron, :error], ^ref, _, %{reason: :check_violation}}
+      assert {:ok, %{triggered: 1}} = Scheduler.run_due(TestRepo, now: @now)
+    end
+
+    test "rows that keep failing cannot fill every batch" do
+      due("a")
+      due("b")
+
+      rejecting("a", fn ->
+        assert {:ok, %{triggered: 0, failed: ["a"]} = first} =
+                 Sweep.run(TestRepo, now: @now, batch_limit: 1)
+
+        assert DateTime.compare(first.next_due_at, @now) == :lt
+
+        assert {:ok, %{triggered: 1, failed: ["a"], next_due_at: @next}} =
+                 Sweep.run(TestRepo, now: @now, batch_limit: 1, failed: first.failed)
+      end)
     end
 
     test "skips unsupported expressions until edited" do
@@ -138,6 +162,52 @@ defmodule PgFlow.Cron.SchedulerTest do
   end
 
   describe "supervision" do
+    test "keeps running through a malformed expression and an unavailable database" do
+      due()
+      schedule("*/2/3 * * * *", "broken")
+      pid = start_scheduler(:elixir)
+      assert %{state: :active} = Scheduler.status(pid)
+      assert length(runs()) == 1
+
+      mark_due()
+      Sandbox.mode(TestRepo, :manual)
+      assert {:error, _} = Scheduler.tick(pid)
+      Sandbox.mode(TestRepo, :auto)
+      assert {:ok, 1} = Scheduler.tick(pid)
+    end
+
+    test "the timer sweeps and schedules the next sweep" do
+      pid = start_scheduler(:elixir)
+      timer = :sys.get_state(pid).timer
+      due()
+      send(pid, {:timeout, timer, :tick})
+      assert %{state: :active} = Scheduler.status(pid)
+      assert length(runs()) == 1
+      next_timer = :sys.get_state(pid).timer
+      assert next_timer != timer
+      assert Process.read_timer(next_timer) <= 15_000
+    end
+
+    test "resolves on retry once the database is available" do
+      Sandbox.mode(TestRepo, :manual)
+      pid = start_scheduler(:auto)
+      assert %{state: :resolving} = Scheduler.status(pid)
+      Sandbox.mode(TestRepo, :auto)
+      send(pid, {:timeout, :sys.get_state(pid).timer, :resolve_backend})
+      assert %{state: :idle, resolved_backend: :pg_cron} = Scheduler.status(pid)
+    end
+
+    test "warns about active jobs on pg_cron when Elixir is forced" do
+      TestRepo.query!("SELECT cron.schedule('pgflow:legacy', '0 0 1 1 *', 'SELECT 1')")
+
+      log =
+        capture_log(fn ->
+          assert %{state: :active} = Scheduler.status(start_scheduler(:elixir))
+        end)
+
+      assert log =~ "may cause duplicate starts"
+    end
+
     test "retries backend resolution when the repo has not started" do
       pid =
         start_supervised!(
@@ -150,9 +220,15 @@ defmodule PgFlow.Cron.SchedulerTest do
     test "auto probes again at boot and leaves Elixir schedules alone on pg_cron" do
       Backend.put_cached(TestRepo, :elixir)
       due()
-      pid = start_scheduler(:auto)
-      assert %{state: :idle, resolved_backend: :pg_cron} = Scheduler.status(pid)
-      assert {:ok, 0} = Scheduler.tick(pid)
+
+      log =
+        capture_log(fn ->
+          pid = start_scheduler(:auto)
+          assert %{state: :idle, resolved_backend: :pg_cron} = Scheduler.status(pid)
+          assert {:ok, 0} = Scheduler.tick(pid)
+        end)
+
+      assert log =~ "these Elixir schedules no longer run: sched."
       assert runs() == []
     end
 
@@ -166,9 +242,21 @@ defmodule PgFlow.Cron.SchedulerTest do
 
     test "only automatic and Elixir modes add a scheduler child" do
       for backend <- [:auto, :elixir, :pg_cron, :disabled] do
-        {:ok, {_, children}} = PgFlow.Supervisor.init(repo: TestRepo, cron_backend: backend)
-        assert Enum.any?(children, &(&1.id == Scheduler)) == backend in [:auto, :elixir]
-        if backend in [:pg_cron, :disabled], do: assert(Backend.get_cached(TestRepo) == backend)
+        Backend.put_cached(TestRepo, :pg_cron)
+        config = [repo: TestRepo, cron_backend: backend, cron_poll_interval: 1_234]
+        {:ok, {_, children}} = PgFlow.Supervisor.init(config)
+
+        if backend in [:auto, :elixir] do
+          assert %{start: {Scheduler, :start_link, [opts]}} =
+                   Enum.find(children, &(&1.id == Scheduler))
+
+          assert opts[:cron_backend] == backend
+          assert opts[:cron_poll_interval] == 1_234
+        else
+          refute Enum.any?(children, &(&1.id == Scheduler))
+        end
+
+        assert Backend.get_cached(TestRepo) == if(backend == :auto, do: nil, else: backend)
       end
     end
   end
@@ -177,17 +265,29 @@ defmodule PgFlow.Cron.SchedulerTest do
     start_supervised!({Scheduler, repo: TestRepo, cron_backend: backend, name: nil})
   end
 
-  defp schedule(expression \\ "0 * * * *") do
-    TestRepo.query!("SELECT pgflow.schedule_cron('sched', $1, $2::jsonb, 'Etc/UTC', 'elixir')", [
+  defp schedule(expression \\ "0 * * * *", slug \\ "sched") do
+    TestRepo.query!("SELECT pgflow.schedule_cron($1, $2, $3::jsonb, 'Etc/UTC', 'elixir')", [
+      slug,
       expression,
       %{"source" => "cron"}
     ])
   end
 
-  defp due do
-    create_simple_flow("sched", [%{slug: "step", deps: []}])
-    schedule()
+  defp due(slug \\ "sched") do
+    create_simple_flow(slug, [%{slug: "step", deps: []}])
+    schedule("0 * * * *", slug)
     mark_due()
+  end
+
+  defp rejecting(slug, fun) do
+    TestRepo.query!(
+      "ALTER TABLE pgflow.cron_schedules ADD CONSTRAINT no_run " <>
+        "CHECK (last_run_id IS NULL OR flow_slug <> '#{slug}')"
+    )
+
+    fun.()
+  after
+    TestRepo.query!("ALTER TABLE pgflow.cron_schedules DROP CONSTRAINT no_run")
   end
 
   defp mark_due,

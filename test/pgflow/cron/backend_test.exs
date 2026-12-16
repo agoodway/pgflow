@@ -77,6 +77,30 @@ defmodule PgFlow.Cron.BackendTest do
     end
   end
 
+  test "detects pg_cron for an ordinary role that can use it but not read its settings" do
+    role = "backend_test_cron_user_#{System.unique_integer([:positive])}"
+
+    assert {:error, :done} =
+             TestRepo.transaction(fn ->
+               TestRepo.query!("CREATE ROLE #{role}")
+               TestRepo.query!("GRANT USAGE ON SCHEMA pgflow, cron TO #{role}")
+               TestRepo.query!("GRANT SELECT ON ALL TABLES IN SCHEMA pgflow TO #{role}")
+               TestRepo.query!("SET LOCAL ROLE #{role}")
+
+               assert {:ok, :pg_cron} = Backend.probe(TestRepo)
+               assert {:ok, []} = PgFlow.Definitions.list_crons(TestRepo)
+
+               assert {:ok, :pg_cron} =
+                        PgFlow.Definitions.schedule(TestRepo, "backend_test_role", "0 * * * *")
+
+               TestRepo.query!("RESET ROLE")
+               TestRepo.query!("DROP FUNCTION pgflow.pg_cron_available()")
+               TestRepo.query!("SET LOCAL ROLE #{role}")
+               assert {:ok, :pg_cron} = Backend.probe(TestRepo)
+               TestRepo.rollback(:done)
+             end)
+  end
+
   describe "resolve/2 and cache helpers" do
     test "returns explicit backend choices without probing or mutating the cache" do
       assert {:ok, :pg_cron} = Backend.resolve(TestRepo, :pg_cron)

@@ -4,11 +4,12 @@ defmodule PgFlow.Cron.Sweep do
   require Logger
 
   alias PgFlow.Client
-  alias PgFlow.Cron.Expression
+  alias PgFlow.Cron.{Backend, Expression}
   alias PgFlow.Queries.Flows
 
   # Select candidates without holding locks across the batch. Recheck eligibility
   # under a row lock in each transaction, including any edits since selection.
+  # Slugs that failed earlier go last, so they cannot fill every batch.
   @candidates """
   WITH ignored AS (
     SELECT * FROM unnest($3::text[], $4::timestamptz[]) AS i(flow_slug, updated_at)
@@ -19,14 +20,17 @@ defmodule PgFlow.Cron.Sweep do
    ORDER BY flow_slug LIMIT $2)
   UNION ALL
   (SELECT flow_slug FROM pgflow.cron_schedules
-   WHERE active AND next_run_at <= $1
-   ORDER BY next_run_at, flow_slug LIMIT $2)
+   WHERE active AND next_run_at <= COALESCE($1::timestamptz, now())
+   ORDER BY flow_slug = ANY($5::text[]), next_run_at, flow_slug LIMIT $2)
   """
 
+  # Each claim reads a fresh clock, so a slow batch cannot advance to a past slot.
   @claim """
-  SELECT cron_expression, timezone, input, next_run_at, updated_at
+  SELECT cron_expression, timezone, input, next_run_at, updated_at,
+    COALESCE($2::timestamptz, now())
   FROM pgflow.cron_schedules
-  WHERE active AND flow_slug = $1 AND (next_run_at IS NULL OR next_run_at <= $2)
+  WHERE active AND flow_slug = $1
+    AND (next_run_at IS NULL OR next_run_at <= COALESCE($2::timestamptz, now()))
   FOR UPDATE SKIP LOCKED
   """
 
@@ -45,42 +49,40 @@ defmodule PgFlow.Cron.Sweep do
 
   @next_due """
   SELECT MIN(next_run_at), now() FROM pgflow.cron_schedules
-  WHERE active AND next_run_at IS NOT NULL
+  WHERE active AND next_run_at IS NOT NULL AND flow_slug <> ALL($1::text[])
   """
 
   @doc false
   @spec run(module(), keyword()) :: {:ok, map()} | {:error, term()}
-  def run(repo, opts) do
+  def run(repo, opts), do: Backend.rescue_unavailable(fn -> sweep(repo, opts) end)
+
+  defp sweep(repo, opts) do
     ignored = Keyword.get(opts, :skip_unschedulable, %{})
     limit = Keyword.get(opts, :batch_limit, 50)
 
-    now =
-      Keyword.get_lazy(opts, :now, fn ->
-        [[now]] = repo.query!("SELECT now()", []).rows
-        now
-      end)
-
+    now = Keyword.get(opts, :now)
+    failed = Keyword.get(opts, :failed, [])
     {slugs, timestamps} = Enum.unzip(ignored)
-    candidates = repo.query!(@candidates, [now, limit, slugs, timestamps]).rows
-    initial = %{initialized: 0, triggered: 0, skipped: 0, ignored: ignored, error: nil}
+    candidates = repo.query!(@candidates, [now, limit, slugs, timestamps, failed]).rows
+
+    initial = %{
+      initialized: 0,
+      triggered: 0,
+      skipped: 0,
+      ignored: ignored,
+      failed: failed,
+      error: nil
+    }
 
     result =
       Enum.reduce(candidates, initial, fn [slug], acc ->
-        repo |> process_row(slug, now) |> record(repo, slug, acc)
+        repo
+        |> process_row(slug, now)
+        |> record(repo, slug, %{acc | failed: acc.failed -- [slug]})
       end)
 
-    [[next_due_at, db_now]] = repo.query!(@next_due, []).rows
+    [[next_due_at, db_now]] = repo.query!(@next_due, [result.failed]).rows
     {:ok, Map.merge(result, %{next_due_at: next_due_at, db_now: db_now})}
-  rescue
-    error in [Postgrex.Error, DBConnection.ConnectionError, DBConnection.OwnershipError] ->
-      {:error, error}
-
-    error in RuntimeError ->
-      if String.starts_with?(error.message, "could not lookup Ecto repo"),
-        do: {:error, error},
-        else: reraise(error, __STACKTRACE__)
-  catch
-    :exit, {reason, _} when reason in [:noproc, :timeout, :shutdown] -> {:error, reason}
   end
 
   defp process_row(repo, slug, now) do
@@ -90,14 +92,14 @@ defmodule PgFlow.Cron.Sweep do
           :unavailable
 
         [row] ->
-          process_locked_row(repo, slug, now, row)
+          process_locked_row(repo, slug, row)
       end
     end)
   rescue
     error in [Postgrex.Error, DBConnection.ConnectionError] -> {:error, error}
   end
 
-  defp process_locked_row(repo, slug, now, [expression, timezone, input, due, updated]) do
+  defp process_locked_row(repo, slug, [expression, timezone, input, due, updated, now]) do
     case Expression.next_run_at(expression, timezone, now) do
       {:ok, next} ->
         advance(repo, slug, due, input, now, next)
@@ -152,12 +154,13 @@ defmodule PgFlow.Cron.Sweep do
 
   defp record({:error, reason}, _, slug, acc) do
     report_error(slug, reason)
-    %{acc | error: reason}
+    %{acc | error: reason, failed: [slug | acc.failed]}
   end
 
   defp report_error(slug, reason) do
     Logger.warning("Cron schedule #{slug} could not run: #{inspect(error_code(reason))}")
-    emit(:error, %{flow_slug: slug, reason: reason})
+    # Database errors can quote run input, so only the code leaves this module.
+    emit(:error, %{flow_slug: slug, reason: error_code(reason)})
   end
 
   defp error_code(%Postgrex.Error{postgres: %{code: code}}), do: code

@@ -244,6 +244,88 @@ defmodule PgFlow.DefinitionsTest do
       assert {:ok, %CronSummary{is_active: false}} = Definitions.get_cron(TestRepo, slug)
     end
 
+    test "scheduling a paused flow again skips missed slots but keeps an active overdue slot" do
+      slug = "definitions_test_reschedule"
+      create_flow(slug)
+      assert {:ok, :elixir} = Definitions.schedule(TestRepo, slug, "0 * * * *")
+      overdue = "UPDATE pgflow.cron_schedules SET next_run_at = now() - interval '1 hour'"
+      future? = "SELECT active, next_run_at > now() FROM pgflow.cron_schedules"
+
+      # A redeploy must not lose the run that is due.
+      TestRepo.query!(overdue)
+      assert {:ok, :elixir} = Definitions.schedule(TestRepo, slug, "0 * * * *")
+      assert %{rows: [[true, false]]} = TestRepo.query!(future?)
+
+      assert {:ok, %CronSummary{next_run_at: next}} = Definitions.get_cron(TestRepo, slug)
+      assert DateTime.before?(next, DateTime.utc_now())
+
+      assert :ok = Definitions.set_cron_active(TestRepo, slug, false)
+
+      TestRepo.query!("SELECT pgflow.schedule_cron($1, '0 * * * *', '{}', 'UTC', 'elixir')", [
+        slug
+      ])
+
+      assert %{rows: [[false, nil]]} = TestRepo.query!(future?)
+
+      assert {:ok, :elixir} = Definitions.schedule(TestRepo, slug, "0 * * * *")
+      assert %{rows: [[true, true]]} = TestRepo.query!(future?)
+    end
+
+    test "pauses a schedule that cannot be evaluated" do
+      TestRepo.query!("SELECT pgflow.schedule_cron('broken', '@reboot', '{}', 'UTC', 'elixir')")
+      assert :ok = Definitions.set_cron_active(TestRepo, "broken", false)
+
+      assert {:error, :invalid_cron_expression} =
+               Definitions.set_cron_active(TestRepo, "broken", true)
+    end
+
+    test "unschedules from both backends unless one is named" do
+      slug = "definitions_test_both"
+
+      schedule_both = fn ->
+        for backend <- [:elixir, :pg_cron],
+            do:
+              assert(
+                {:ok, _} = Definitions.schedule(TestRepo, slug, "0 * * * *", backend: backend)
+              )
+      end
+
+      jobs = fn ->
+        TestRepo.query!("SELECT 1 FROM cron.job WHERE jobname = $1", ["pgflow:" <> slug]).num_rows
+      end
+
+      schedule_both.()
+      assert :ok = Definitions.unschedule(TestRepo, slug, backend: :elixir)
+      assert jobs.() == 1
+
+      schedule_both.()
+      assert :ok = Definitions.unschedule(TestRepo, slug)
+      assert jobs.() == 0
+      assert %{rows: []} = TestRepo.query!("SELECT 1 FROM pgflow.cron_schedules")
+    end
+
+    test "defaults the timezone to the config of the same repo" do
+      previous_database = Calendar.get_time_zone_database()
+      previous_config = :persistent_term.get({PgFlow, :config}, nil)
+      Calendar.put_time_zone_database(PgFlow.Test.FixedTimeZoneDatabase)
+
+      on_exit(fn ->
+        Calendar.put_time_zone_database(previous_database)
+
+        if previous_config,
+          do: :persistent_term.put({PgFlow, :config}, previous_config),
+          else: :persistent_term.erase({PgFlow, :config})
+      end)
+
+      for {repo, timezone} <- [{TestRepo, "America/New_York"}, {SomeOtherRepo, "Etc/UTC"}] do
+        :persistent_term.put({PgFlow, :config}, repo: repo, cron_timezone: "America/New_York")
+        assert {:ok, :elixir} = Definitions.schedule(TestRepo, "zoned", "0 8 * * *")
+
+        assert %{rows: [[^timezone]]} =
+                 TestRepo.query!("SELECT timezone FROM pgflow.cron_schedules")
+      end
+    end
+
     test "rejects invalid parameters before writing" do
       assert {:error, :invalid_flow_slug} = Definitions.schedule(TestRepo, "a-b", "* * * * *")
       assert {:error, :invalid_cron_expression} = Definitions.schedule(TestRepo, :alpha, "bogus")
@@ -252,7 +334,10 @@ defmodule PgFlow.DefinitionsTest do
                Definitions.schedule(TestRepo, :alpha, "* * * * *", input: [])
 
       assert {:error, :invalid_timezone} =
-               Definitions.schedule(TestRepo, :alpha, "* * * * *", timezone: "unknown")
+               Definitions.schedule(TestRepo, :alpha, "* * * * *", timezone: "")
+
+      assert {:error, :utc_only_time_zone_database} =
+               Definitions.schedule(TestRepo, :alpha, "* * * * *", timezone: "America/New_York")
 
       assert {:error, :invalid_active} =
                Definitions.schedule(TestRepo, :alpha, "* * * * *", active: 1)

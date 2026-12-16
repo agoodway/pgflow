@@ -6,7 +6,7 @@ defmodule PgFlow.DSL.Validation do
   validate module attributes during compilation.
   """
 
-  alias Crontab.CronExpression.Parser, as: CronParser
+  alias PgFlow.Cron.Expression
 
   @doc false
   @spec compile_error!(Macro.Env.t(), String.t()) :: no_return()
@@ -287,7 +287,7 @@ defmodule PgFlow.DSL.Validation do
   end
 
   defp validate_cron_schedule!(schedule, env) do
-    case CronParser.parse(schedule) do
+    case Expression.parse(schedule) do
       {:ok, _} ->
         :ok
 

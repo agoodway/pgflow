@@ -2,8 +2,8 @@
 
 This release aligns Elixir PgFlow with upstream pgflow 0.17.2 at git SHA
 `baa9e43f5f9122133deacbc3e8ffc80e284b4f50`. The shared database contract is
-core V03 and helpers V08. An Elixir 0.7.0 worker and a TypeScript 0.17.x
-worker can use one database in flow mode.
+core V03 and helpers V08. Workers from this release and TypeScript 0.17.x
+workers can use one database in flow mode.
 
 The September 2026 alignment (core V02, helpers V05/V06) is the previous
 release. Its procedure stays in
@@ -111,7 +111,7 @@ All paths converge on core V03 + helpers V08:
    helpers (`PgFlow.HelpersMigration.up(version: 8)`). Do not rerun a stamped setup.
 4. **Core V03 + helpers V07** — run `mix pgflow.setup --upgrade` and `mix ecto.migrate` before updating workers. The generated upgrade is forward-only. A manual V08 downgrade drops Elixir schedules.
 
-### Consumer migration history (0.7.0 behavior change)
+### Consumer migration history (since 0.7.0)
 
 A bare `PgFlow.Migration.up()` tracks the newest bundled library version, and so
 does a bare `PgFlow.HelpersMigration.up()`. An old setup migration that calls

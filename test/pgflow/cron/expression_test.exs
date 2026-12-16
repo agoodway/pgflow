@@ -93,9 +93,64 @@ defmodule PgFlow.Cron.ExpressionTest do
       assert {:ok, ~U[2026-11-01 05:30:00Z]} =
                Expression.next_run_at("30 1 * * *", "Test/DST", ~U[2026-11-01 04:30:00Z])
 
-      # During second pass (01:15 EST = 06:15Z): skips past first pass and resolves to 01:30 EST (06:30Z)
-      assert {:ok, ~U[2026-11-01 06:30:00Z]} =
+      # During second pass (01:15 EST = 06:15Z): a late sweep must not repeat today's run
+      assert {:ok, ~U[2026-11-02 06:30:00Z]} =
                Expression.next_run_at("30 1 * * *", "Test/DST", ~U[2026-11-01 06:15:00Z])
+    end
+
+    test "frequent schedules keep running through both passes of a repeated hour" do
+      Calendar.put_time_zone_database(DSTTestTimeZoneDatabase)
+
+      for {expression, now, next} <- [
+            {"* * * * *", ~U[2026-11-01 05:59:00Z], ~U[2026-11-01 06:00:00Z]},
+            {"*/15 * * * *", ~U[2026-11-01 05:45:00Z], ~U[2026-11-01 06:00:00Z]},
+            {"0 * * * *", ~U[2026-11-01 05:00:00Z], ~U[2026-11-01 06:00:00Z]},
+            {"0 * * * *", ~U[2026-11-01 06:00:00Z], ~U[2026-11-01 07:00:00Z]},
+            # The skipped hour adds no extra run at 03:00.
+            {"30 * * * *", ~U[2026-03-08 06:30:00Z], ~U[2026-03-08 07:30:00Z]}
+          ] do
+        assert {expression, {:ok, next}} ==
+                 {expression, Expression.next_run_at(expression, "Test/DST", now)}
+      end
+    end
+
+    test "matches pg_cron on day and step semantics" do
+      # 2026-12-16 is a Wednesday.
+      now = ~U[2026-12-16 12:00:00Z]
+
+      for {expression, next} <- [
+            # Either restricted day field matches.
+            {"0 9 1 * 1", ~U[2026-12-21 09:00:00Z]},
+            {"0 9 18 * 1", ~U[2026-12-18 09:00:00Z]},
+            # A starred day field must match too.
+            {"0 0 */2 * 1", ~U[2026-12-21 00:00:00Z]},
+            {"0 0 1 */3 *", ~U[2027-01-01 00:00:00Z]},
+            {"0 0 */2 * *", ~U[2026-12-17 00:00:00Z]},
+            {"0 0 * * */3", ~U[2026-12-19 00:00:00Z]},
+            {"0 0 * * 0-6/6", ~U[2026-12-19 00:00:00Z]},
+            {"0  0 * *  0 ", ~U[2026-12-20 00:00:00Z]},
+            {"0 0 * * 7", ~U[2026-12-20 00:00:00Z]}
+          ] do
+        assert {expression, {:ok, next}} ==
+                 {expression, Expression.next_run_at(expression, "Etc/UTC", now)}
+      end
+    end
+
+    test "rejects input that makes crontab raise or loop forever" do
+      for expression <- [
+            "*/2/3 * * * *",
+            "0 0 L/2 * *",
+            "0 0 * * 0L",
+            "0 0 15W/2 * *",
+            "0 0 * * 1#2#3",
+            "1-5/x * * * *",
+            "0 0 1 1 * 2030x",
+            "0",
+            "0 0 * *"
+          ] do
+        assert {expression, {:error, :invalid_expression}} ==
+                 {expression, Expression.next_run_at(expression, "Etc/UTC")}
+      end
     end
 
     test "returns errors for unsupported, invalid, nil, and impossible inputs" do
@@ -111,8 +166,11 @@ defmodule PgFlow.Cron.ExpressionTest do
       assert {:error, :invalid_timezone} = Expression.next_run_at("0 * * * *", nil, now)
       assert {:error, :invalid_timezone} = Expression.next_run_at("0 * * * *", "", now)
 
-      assert {:error, :invalid_timezone} =
+      assert {:error, :utc_only_time_zone_database} =
                Expression.next_run_at("0 * * * *", "America/New_York", now)
+
+      Calendar.put_time_zone_database(FixedTimeZoneDatabase)
+      assert {:error, _} = Expression.next_run_at("0 * * * *", "America/New_Yrok", now)
 
       assert {:error, :no_next_run} = Expression.next_run_at("0 0 31 2 *", "Etc/UTC", now)
     end

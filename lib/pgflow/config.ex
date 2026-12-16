@@ -27,7 +27,7 @@ defmodule PgFlow.Config do
     * `:worker_options` (optional) - Map of flow or job module to per-worker option keywords (`:max_concurrency`, `:batch_size`). Keys must be listed in `:flows` or `:jobs`; an entry applies whether `PgFlow.FlowStarter` or `PgFlow.start_worker/2` starts that module's worker, and `start_worker/2` options override it. Default: `%{}`.
     * `:cron_backend` (optional) - Cron scheduler backend. `:auto` (use `pg_cron` when available, otherwise fall back to the Elixir OTP scheduler), `:pg_cron`, `:elixir`, or `:disabled`. Default: `:auto`.
     * `:cron_poll_interval` (optional) - Maximum milliseconds between Elixir cron scheduler sweeps. Default: `15_000`. Max: `300_000` (5 minutes).
-    * `:cron_timezone` (optional) - Default IANA time zone name for cron schedules (must be a non-empty string). Default: `"Etc/UTC"`.
+    * `:cron_timezone` (optional) - Default IANA time zone name for `PgFlow.Definitions.schedule/4` on the Elixir backend (must be a non-empty string). Generated migrations use `--cron-timezone` instead. Default: `"Etc/UTC"`.
 
   ## Interval Constraints
 

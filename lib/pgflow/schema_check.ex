@@ -160,7 +160,8 @@ defmodule PgFlow.SchemaCheck do
   Runs advisory checks against `repo` and returns one human-readable message
   per finding, or `[]` when nothing needs attention.
 
-  Checks for active schedules with the same slug on both cron backends.
+  Checks for active schedules with the same slug on both cron backends, and for
+  Elixir schedules that stopped running because pg_cron became available.
   The notification checks inspect only the `trigger_notify_queue_insert_listeners`
   triggers on flow queues managed by `PgFlow.FlowStarter`. They report:
 
@@ -205,7 +206,8 @@ defmodule PgFlow.SchemaCheck do
     do: [
       &check_notify_throttle_rows/1,
       &check_partitioned_notify_queues/1,
-      &check_duplicate_schedules/1
+      &check_duplicate_schedules/1,
+      &check_stopped_schedules/1
     ]
 
   defp check_duplicate_schedules(repo) do
@@ -220,6 +222,22 @@ defmodule PgFlow.SchemaCheck do
 
       {:error, error} ->
         {:error, "failed to inspect duplicate cron schedules: #{inspect(error)}"}
+    end
+  end
+
+  # Slugs active on both backends still run, so check_duplicate_schedules/1 covers them.
+  defp check_stopped_schedules(repo) do
+    with {:ok, :pg_cron} <- Backend.probe(repo),
+         {:ok, elixir} <- Backend.elixir_active_slugs(repo),
+         {:ok, both} <- Backend.both_backends_active_slugs(repo),
+         [_ | _] = stopped <- elixir -- both do
+      {:error,
+       "Elixir schedules do not run while pg_cron is selected, which is the default when it " <>
+         "is available. Schedule these flows on pg_cron or set cron_backend: :elixir: " <>
+         Enum.join(stopped, ", ")}
+    else
+      {:error, error} -> {:error, "failed to inspect Elixir schedules: #{inspect(error)}"}
+      _ -> :ok
     end
   end
 

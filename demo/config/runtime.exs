@@ -47,9 +47,9 @@ config :pgflow_demo,
 if config_env() == :prod do
   unless Code.ensure_loaded?(PgFlow.Migration) and PgFlow.Migration.current_version() >= 3 and
            Code.ensure_loaded?(PgFlow.HelpersMigration) and
-           PgFlow.HelpersMigration.current_version() >= 7 do
+           PgFlow.HelpersMigration.current_version() >= 8 do
     raise """
-    [pgflow_demo] Production deployment requires PgFlow core V03 and helpers V07.
+    [pgflow_demo] Production deployment requires PgFlow core V03 and helpers V08.
     For local verification against the parent checkout, build from demo/ with:
 
         MIX_ENV=prod mix compile --warnings-as-errors

@@ -21,6 +21,7 @@ if Code.ensure_loaded?(Phoenix.LiveView) do
         |> assign(:page_title, cron_slug)
         |> assign(:base_path, session["base_path"] || "/pgflow")
         |> assign(:cron_slug, cron_slug)
+        |> assign(:cron, nil)
 
       {:ok, socket |> LiveHelpers.subscribe_to_updates() |> load_cron()}
     end
@@ -50,8 +51,11 @@ if Code.ensure_loaded?(Phoenix.LiveView) do
           |> load_recent_runs()
           |> LiveHelpers.schedule_refresh()
 
-        {:error, _} ->
+        {:error, :not_found} ->
           push_navigate(socket, to: "#{socket.assigns.base_path}/crons")
+
+        {:error, _} ->
+          LiveHelpers.schedule_refresh(socket)
       end
     end
 
@@ -87,6 +91,9 @@ if Code.ensure_loaded?(Phoenix.LiveView) do
     def render(assigns) do
       ~H"""
       <Layouts.dashboard_layout current_page={:crons} base_path={@base_path}>
+        <p :if={!@cron} role="alert" class="text-red-700 dark:text-red-400">
+          Unable to load this schedule. Retrying automatically.
+        </p>
         <div :if={@cron}>
           <!-- Header -->
           <div class="mb-6">

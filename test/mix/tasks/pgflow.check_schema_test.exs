@@ -117,6 +117,20 @@ defmodule Mix.Tasks.Pgflow.CheckSchemaTest do
   end
 
   describe "SchemaCheck.warnings/2" do
+    test "reports Elixir schedules that stopped because pg_cron is available" do
+      {:error, warnings} =
+        TestRepo.transaction(fn ->
+          TestRepo.query!(
+            "SELECT pgflow.schedule_cron('stopped', '0 * * * *', '{}', 'UTC', 'elixir')"
+          )
+
+          TestRepo.rollback(SchemaCheck.warnings(TestRepo))
+        end)
+
+      assert [warning] = Enum.filter(warnings, &(&1 =~ "Elixir schedules do not run"))
+      assert warning =~ "stopped"
+    end
+
     test "warns only when the same schedule is active on both backends" do
       assert {:error, :done} =
                TestRepo.transaction(fn ->

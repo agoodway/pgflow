@@ -46,6 +46,39 @@ defmodule PgFlowDashboard.Live.CronsLiveTest do
     assert {:live, :redirect, %{to: "/pgflow/crons"}} = redirected.redirected
   end
 
+  test "lists only the selected backend's schedules" do
+    create_flow("dashboard_pg_cron")
+    TestRepo.query!("SELECT cron.schedule('pgflow:dashboard_pg_cron', '0 * * * *', 'SELECT 1')")
+
+    for {backend, subtitle, shown} <- [
+          {:elixir, "· Elixir", ["dashboard_cron"]},
+          {:pg_cron, "· pg_cron", ["dashboard_pg_cron"]},
+          {:disabled, "disabled on this node", []}
+        ] do
+      Backend.put_cached(TestRepo, backend)
+      assert {:ok, index} = Index.mount(%{}, @session, socket())
+      html = render_component(&Index.render/1, index.assigns)
+      assert html =~ subtitle
+
+      for slug <- ["dashboard_cron", "dashboard_pg_cron"],
+          do: assert(html =~ "/crons/#{slug}" == slug in shown)
+    end
+  end
+
+  test "the detail page stays open and recovers when the schedule cannot be read" do
+    {:error, failed} =
+      TestRepo.transaction(fn ->
+        TestRepo.query!("ALTER TABLE pgflow.cron_schedules RENAME TO unavailable_schedules")
+        assert {:ok, failed} = Show.mount(%{"id" => "dashboard_cron"}, @session, socket())
+        TestRepo.rollback(failed)
+      end)
+
+    assert is_nil(failed.redirected)
+    assert render_component(&Show.render/1, failed.assigns) =~ "Unable to load this schedule"
+    assert {:noreply, recovered} = Show.handle_info(:refresh, failed)
+    assert render_component(&Show.render/1, recovered.assigns) =~ "Hourly"
+  end
+
   test "reports a failed count and recovers on the next refresh" do
     {:error, socket} =
       TestRepo.transaction(fn ->

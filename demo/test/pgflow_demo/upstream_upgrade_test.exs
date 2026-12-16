@@ -26,7 +26,7 @@ defmodule PgflowDemo.UpstreamUpgradeTest do
     UpstreamUpgradeFixture.migrate_all!(fixture)
 
     assert UpstreamUpgradeFixture.core_version(fixture) == 3
-    assert UpstreamUpgradeFixture.helpers_version(fixture) == 7
+    assert UpstreamUpgradeFixture.helpers_version(fixture) == 8
     assert helpers_v06_contract!(fixture)
     assert v03_contract!(fixture)
     assert dashboard_comment(fixture) == "PgFlowDashboard version=4"
@@ -124,6 +124,9 @@ defmodule PgflowDemo.UpstreamUpgradeTest do
              fixture,
              "SELECT count(*) FROM pgflow.step_tasks WHERE queue_name IS NULL"
            ) == 0
+
+    UpstreamUpgradeFixture.migrate_helpers_v08!(fixture)
+    assert UpstreamUpgradeFixture.helpers_version(fixture) == 8
   end
 
   test "upgrade wrapper is forward-only", %{fixture: fixture} do

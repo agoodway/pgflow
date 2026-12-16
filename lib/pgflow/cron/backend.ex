@@ -25,8 +25,12 @@ defmodule PgFlow.Cron.Backend do
       WHERE extname = 'pg_cron'
     )
     AND COALESCE(
-      pg_catalog.current_setting('cron.database_name', true) = pg_catalog.current_database(),
-      false
+      (
+        SELECT setting = pg_catalog.current_database()
+        FROM pg_catalog.pg_settings
+        WHERE name = 'cron.database_name'
+      ),
+      NOT pg_catalog.pg_has_role('pg_read_all_settings', 'USAGE')
     )
     AND CASE
       WHEN pg_catalog.to_regnamespace('cron') IS NOT NULL
@@ -45,6 +49,13 @@ defmodule PgFlow.Cron.Backend do
 
   @cron_schedules_exists_sql """
   SELECT pg_catalog.to_regclass('pgflow.cron_schedules') IS NOT NULL
+  """
+
+  @elixir_active_slugs_sql """
+  SELECT flow_slug
+  FROM pgflow.cron_schedules
+  WHERE active
+  ORDER BY flow_slug ASC
   """
 
   @both_backends_active_slugs_sql """
@@ -163,10 +174,37 @@ defmodule PgFlow.Cron.Backend do
   @spec both_backends_active_slugs(module()) :: {:ok, [String.t()]} | {:error, term()}
   def both_backends_active_slugs(repo) when is_atom(repo) do
     case probe(repo) do
-      {:ok, :pg_cron} -> query_both_backends_active_slugs(repo)
+      {:ok, :pg_cron} -> query_schedule_slugs(repo, @both_backends_active_slugs_sql)
       {:ok, :elixir} -> {:ok, []}
       {:error, reason} -> {:error, reason}
     end
+  end
+
+  @doc """
+  Returns the sorted list of active `flow_slug` values in `pgflow.cron_schedules`.
+
+  These only run on the Elixir scheduler, so they stop when `pg_cron` is selected.
+  Returns `{:ok, []}` when the table has not been created yet.
+  """
+  @spec elixir_active_slugs(module()) :: {:ok, [String.t()]} | {:error, term()}
+  def elixir_active_slugs(repo) when is_atom(repo) do
+    query_schedule_slugs(repo, @elixir_active_slugs_sql)
+  end
+
+  @doc false
+  @spec rescue_unavailable((-> result)) :: result | {:error, term()} when result: term()
+  def rescue_unavailable(fun) do
+    fun.()
+  rescue
+    error in [DBConnection.ConnectionError, DBConnection.OwnershipError, Postgrex.Error] ->
+      {:error, error}
+
+    error in RuntimeError ->
+      if String.starts_with?(error.message, "could not lookup Ecto repo"),
+        do: {:error, error},
+        else: reraise(error, __STACKTRACE__)
+  catch
+    :exit, {reason, _} when reason in [:noproc, :timeout, :shutdown] -> {:error, reason}
   end
 
   defp cache_key(repo) do
@@ -216,16 +254,16 @@ defmodule PgFlow.Cron.Backend do
     end
   end
 
-  defp query_both_backends_active_slugs(repo) do
+  defp query_schedule_slugs(repo, sql) do
     case query_boolean(repo, @cron_schedules_exists_sql) do
-      {:ok, true} -> fetch_both_backends_active_slugs(repo)
+      {:ok, true} -> fetch_slugs(repo, sql)
       {:ok, false} -> {:ok, []}
       {:error, reason} -> {:error, reason}
     end
   end
 
-  defp fetch_both_backends_active_slugs(repo) do
-    case repo.query(@both_backends_active_slugs_sql, []) do
+  defp fetch_slugs(repo, sql) do
+    case repo.query(sql, []) do
       {:ok, %{rows: rows}} -> {:ok, Enum.map(rows, fn [slug] -> slug end)}
       {:error, reason} -> {:error, reason}
     end

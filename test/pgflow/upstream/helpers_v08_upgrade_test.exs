@@ -125,13 +125,13 @@ defmodule PgFlow.Upstream.HelpersV08UpgradeTest do
         [next_run]
       )
 
-      # Re-scheduling with same expression and timezone preserves next_run_at and reactivates.
+      # Re-scheduling with same expression and timezone preserves next_run_at and the pause.
       assert scalar!(
                "SELECT pgflow.schedule_cron($1, $2, $3::jsonb, $4, $5)",
                ["v08_test", "0 * * * *", %{"a" => 2}, "Etc/UTC", "elixir"]
              ) == "elixir"
 
-      assert [[%{"a" => 2}, true, ^next_run]] =
+      assert [[%{"a" => 2}, false, ^next_run]] =
                TestRepo.query!(
                  """
                  SELECT input, active, next_run_at
@@ -227,6 +227,21 @@ defmodule PgFlow.Upstream.HelpersV08UpgradeTest do
 
       assert_raise Postgrex.Error, ~r/Invalid cron backend/, fn ->
         TestRepo.query!("SELECT pgflow.unschedule_cron('valid_slug', 'oban')")
+      end
+
+      # Rows written without the helper cannot hold values that would break a sweep.
+      for values <- [
+            "'bad slug!', '0 * * * *', '{}', NULL",
+            "'valid_slug', ' ', '{}', NULL",
+            "'valid_slug', '0 * * * *', 'null', NULL",
+            "'valid_slug', '0 * * * *', '{}', 'infinity'"
+          ] do
+        assert_raise Postgrex.Error, ~r/check_violation/, fn ->
+          TestRepo.query!(
+            "INSERT INTO pgflow.cron_schedules (flow_slug, cron_expression, input, next_run_at) " <>
+              "VALUES (#{values})"
+          )
+        end
       end
     end)
   end

@@ -12,7 +12,6 @@ defmodule PgFlow.Definitions do
 
   import Ecto.Query
 
-  alias Crontab.CronExpression.Parser, as: CronParser
   alias PgFlow.Cron.{Backend, Expression}
   alias PgFlow.{CronSummary, DefinitionSummary}
   alias PgFlow.Queries.{Flows, Helpers}
@@ -163,7 +162,8 @@ defmodule PgFlow.Definitions do
 
     * `:backend` - `:auto` (default), `:pg_cron`, `:elixir` or `:disabled`.
     * `:input` - JSON object passed to each run. Defaults to `%{}`.
-    * `:active` - Enable the schedule immediately. Defaults to `true`.
+    * `:active` - Enable the schedule immediately, resuming it if it was paused.
+      Defaults to `true`.
     * `:timezone` - Elixir schedule timezone. Defaults to the repo's configured
       `:cron_timezone` or `"Etc/UTC"`. PostgreSQL uses its global `cron.timezone`.
 
@@ -179,7 +179,8 @@ defmodule PgFlow.Definitions do
     timezone = Keyword.get_lazy(opts, :timezone, fn -> default_timezone(repo) end)
 
     with {:ok, backend, slug} <- write_target(repo, flow_slug, opts),
-         :ok <- validate_schedule(expression, input, active, timezone) do
+         :ok <- validate_schedule(input, active, timezone),
+         :ok <- validate_expression(backend, expression, timezone) do
       args = [slug, expression, input, timezone, Atom.to_string(backend)]
 
       repo.transact(fn -> register_schedule(repo, backend, slug, active, args) end)
@@ -191,7 +192,9 @@ defmodule PgFlow.Definitions do
   @doc """
   Pauses or resumes a schedule on the selected `:backend`.
 
-  Resuming an Elixir schedule skips occurrences missed while paused.
+  Resuming an Elixir schedule skips occurrences missed while paused. On pg_cron,
+  changing the state needs `EXECUTE` on `cron.alter_job`, which pg_cron does not
+  grant to ordinary roles.
 
       PgFlow.Definitions.set_cron_active(MyApp.Repo, :daily_report, false)
   """
@@ -207,8 +210,9 @@ defmodule PgFlow.Definitions do
   end
 
   @doc """
-  Removes a schedule from the selected `:backend`, even if its definition
-  is missing. An absent schedule is a successful no-op.
+  Removes a schedule from every available backend, even if its definition
+  is missing. Pass `:backend` to remove it from that backend only. An absent
+  schedule is a successful no-op.
 
   Only pg_cron entries owned by the current database role are removed.
   If another role's entry remains visible, returns `{:error, :not_owned}`.
@@ -218,8 +222,10 @@ defmodule PgFlow.Definitions do
   """
   @spec unschedule(module(), String.t() | atom(), keyword()) :: :ok | {:error, term()}
   def unschedule(repo, flow_slug, opts \\ []) do
-    with {:ok, backend, slug} <- write_target(repo, flow_slug, opts) do
-      remove_schedule(repo, backend, slug)
+    with {:ok, backend, slug} <- write_target(repo, flow_slug, opts),
+         target = opts |> Keyword.get(:backend, :auto) |> Atom.to_string(),
+         {:ok, _} <- repo.query("SELECT pgflow.unschedule_cron($1, $2)", [slug, target]) do
+      if backend == :pg_cron, do: ensure_no_foreign_schedule(repo, "pgflow:#{slug}"), else: :ok
     end
   rescue
     error in [Postgrex.Error, DBConnection.ConnectionError] -> {:error, error}
@@ -243,21 +249,37 @@ defmodule PgFlow.Definitions do
     if config[:repo] == repo, do: Keyword.get(config, :cron_timezone, "Etc/UTC"), else: "Etc/UTC"
   end
 
-  defp validate_schedule(_, input, _, _) when not is_map(input), do: {:error, :invalid_input}
+  defp validate_schedule(input, _, _) when not is_map(input), do: {:error, :invalid_input}
 
-  defp validate_schedule(_, _, active, _) when not is_boolean(active),
+  defp validate_schedule(_, active, _) when not is_boolean(active),
     do: {:error, :invalid_active}
 
-  defp validate_schedule(_, _, _, tz) when not is_binary(tz) or tz == "",
+  defp validate_schedule(_, _, tz) when not is_binary(tz) or tz == "",
     do: {:error, :invalid_timezone}
 
-  defp validate_schedule(expr, _, _, _) when not is_binary(expr),
-    do: {:error, :invalid_cron_expression}
+  defp validate_schedule(_, _, _), do: :ok
 
-  defp validate_schedule(expression, _, _, _) do
-    case CronParser.parse(expression) do
+  defp validate_expression(:elixir, expression, timezone) do
+    with {:ok, _next} <- next_elixir_run(expression, timezone, DateTime.utc_now()), do: :ok
+  end
+
+  defp validate_expression(:pg_cron, expression, _timezone) do
+    case Expression.parse(expression) do
       {:ok, _} -> :ok
       {:error, _} -> {:error, :invalid_cron_expression}
+    end
+  end
+
+  defp next_elixir_run(expression, timezone, now) do
+    case Expression.next_run_at(expression, timezone, now) do
+      {:ok, next} ->
+        {:ok, next}
+
+      {:error, reason} when reason in [:invalid_timezone, :utc_only_time_zone_database] ->
+        {:error, reason}
+
+      {:error, _reason} ->
+        {:error, :invalid_cron_expression}
     end
   end
 
@@ -272,17 +294,22 @@ defmodule PgFlow.Definitions do
     job_name = "pgflow:#{slug}"
 
     sql = """
-    SELECT cron.alter_job(jobid, active => $2)
+    SELECT jobid, active
     FROM cron.job
     WHERE jobname = $1 AND username = CURRENT_USER
     """
 
-    case repo.query(sql, [job_name, active]) do
-      {:ok, %{num_rows: 0}} ->
+    case repo.query(sql, [job_name]) do
+      {:ok, %{rows: []}} ->
         with :ok <- ensure_no_foreign_schedule(repo, job_name), do: {:error, :not_found}
 
-      {:ok, _} ->
+      {:ok, %{rows: [[_job_id, ^active]]}} ->
         {:ok, :pg_cron}
+
+      # pg_cron only lets roles granted EXECUTE call this, so skip it when possible.
+      {:ok, %{rows: [[job_id, _active]]}} ->
+        with {:ok, _} <- repo.query("SELECT cron.alter_job($1, active => $2)", [job_id, active]),
+             do: {:ok, :pg_cron}
 
       {:error, reason} ->
         {:error, reason}
@@ -313,32 +340,11 @@ defmodule PgFlow.Definitions do
   defp schedule_next_run(%{active: true, next_run_at: %DateTime{} = next}, true, _now),
     do: {:ok, next}
 
-  defp schedule_next_run(schedule, _active, now) do
-    case Expression.next_run_at(schedule.cron_expression, schedule.timezone, now) do
-      {:ok, next} -> {:ok, next}
-      {:error, :invalid_timezone} -> {:error, :invalid_timezone}
-      {:error, _} -> {:error, :invalid_cron_expression}
-    end
-  end
+  # Clearing the slot means resuming, by any path, starts from the next occurrence.
+  defp schedule_next_run(_schedule, false, _now), do: {:ok, nil}
 
-  defp remove_schedule(repo, :elixir, slug) do
-    repo.delete_all(from(s in CronSchedule, where: s.flow_slug == ^slug))
-    :ok
-  end
-
-  defp remove_schedule(repo, :pg_cron, slug) do
-    job_name = "pgflow:#{slug}"
-
-    sql = """
-    SELECT cron.unschedule(jobid)
-    FROM cron.job
-    WHERE jobname = $1 AND username = CURRENT_USER
-    """
-
-    with {:ok, _} <- repo.query(sql, [job_name]) do
-      ensure_no_foreign_schedule(repo, job_name)
-    end
-  end
+  defp schedule_next_run(schedule, true, now),
+    do: next_elixir_run(schedule.cron_expression, schedule.timezone, now)
 
   defp ensure_no_foreign_schedule(repo, job_name) do
     case repo.query(
@@ -496,7 +502,9 @@ defmodule PgFlow.Definitions do
       select: %{
         cron_expression: job.schedule,
         is_active: coalesce(job.active, true),
-        timezone: fragment("current_setting('cron.timezone', true)")
+        # Roles that cannot read the setting see no row, and so no next run time.
+        timezone: fragment("(SELECT setting FROM pg_settings WHERE name = 'cron.timezone')"),
+        next_run_at: type(^nil, :utc_datetime_usec)
       }
     )
   end
@@ -505,7 +513,12 @@ defmodule PgFlow.Definitions do
     from(f in Flow,
       join: s in CronSchedule,
       on: s.flow_slug == f.flow_slug,
-      select: %{cron_expression: s.cron_expression, is_active: s.active, timezone: s.timezone}
+      select: %{
+        cron_expression: s.cron_expression,
+        is_active: s.active,
+        timezone: s.timezone,
+        next_run_at: s.next_run_at
+      }
     )
   end
 
@@ -548,7 +561,8 @@ defmodule PgFlow.Definitions do
       |> Map.delete(:timezone)
       |> Map.put(
         :next_run_at,
-        Expression.next_run_at_or_nil(record.cron_expression, record.timezone, now)
+        record.next_run_at ||
+          Expression.next_run_at_or_nil(record.cron_expression, record.timezone, now)
       )
       |> CronSummary.new()
     end)

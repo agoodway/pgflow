@@ -612,10 +612,7 @@ defmodule PgFlow.Worker.UpstreamLifecycleTest do
       end
     end
 
-    case Process.whereis(PgFlow.TaskSupervisor) do
-      ^task_supervisor -> Process.unregister(PgFlow.TaskSupervisor)
-      _ -> :ok
-    end
+    IntegrationCase.unregister_task_supervisor(task_supervisor)
 
     :persistent_term.erase({PgFlow, :config})
     :persistent_term.erase({PgFlow, :repo})

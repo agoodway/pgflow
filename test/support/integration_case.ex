@@ -357,6 +357,21 @@ defmodule PgFlow.IntegrationCase do
   end
 
   @doc """
+  Unregisters a test's `PgFlow.TaskSupervisor`.
+
+  The supervisor is linked to the test process, so it can exit and unregister itself
+  at any point during `on_exit`.
+  """
+  def unregister_task_supervisor(task_supervisor) do
+    if Process.whereis(PgFlow.TaskSupervisor) == task_supervisor,
+      do: Process.unregister(PgFlow.TaskSupervisor)
+
+    :ok
+  rescue
+    ArgumentError -> :ok
+  end
+
+  @doc """
   Ensures a worker is registered for a queue.
   Uses the pgflow_tests.ensure_worker helper.
   """

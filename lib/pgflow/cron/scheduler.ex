@@ -12,6 +12,8 @@ defmodule PgFlow.Cron.Scheduler do
 
   alias PgFlow.Cron.{Backend, Sweep}
 
+  @locked_row_delay 1_000
+
   @type status :: %{
           configured_backend: Backend.configured(),
           resolved_backend: Backend.resolved() | nil,
@@ -92,7 +94,8 @@ defmodule PgFlow.Cron.Scheduler do
       interval: Keyword.get(opts, :cron_poll_interval, 15_000),
       backoff: 1_000,
       timer: nil,
-      ignored: %{}
+      ignored: %{},
+      failed: []
     }
 
     {:ok, state, {:continue, :resolve_backend}}
@@ -141,21 +144,27 @@ defmodule PgFlow.Cron.Scheduler do
   end
 
   defp resolve(repo, configured) do
-    case configured do
-      :auto -> Backend.probe(repo)
-      :elixir -> check_existing_jobs(repo)
-      other -> Backend.resolve(repo, other)
-    end
-  rescue
-    error in [DBConnection.ConnectionError, DBConnection.OwnershipError, Postgrex.Error] ->
-      {:error, error}
+    Backend.rescue_unavailable(fn ->
+      case configured do
+        :auto -> probe(repo)
+        :elixir -> check_existing_jobs(repo)
+        other -> Backend.resolve(repo, other)
+      end
+    end)
+  end
 
-    error in RuntimeError ->
-      if String.starts_with?(error.message, "could not lookup Ecto repo"),
-        do: {:error, error},
-        else: reraise(error, __STACKTRACE__)
-  catch
-    :exit, {reason, _} when reason in [:noproc, :timeout, :shutdown] -> {:error, reason}
+  defp probe(repo) do
+    with {:ok, :pg_cron} <- Backend.probe(repo),
+         {:ok, stopped} <- Backend.elixir_active_slugs(repo) do
+      if stopped != [] do
+        Logger.warning(
+          "pg_cron is now available, so these Elixir schedules no longer run: " <>
+            "#{Enum.join(stopped, ", ")}. Schedule them again on pg_cron, or set cron_backend: :elixir"
+        )
+      end
+
+      {:ok, :pg_cron}
+    end
   end
 
   defp check_existing_jobs(repo) do
@@ -189,13 +198,11 @@ defmodule PgFlow.Cron.Scheduler do
   end
 
   defp sweep(state) do
-    case Sweep.run(state.repo, skip_unschedulable: state.ignored) do
-      {:ok, %{error: nil} = result} ->
-        delay = delay(result, state.interval)
-        {{:ok, result.triggered}, schedule(%{state | ignored: result.ignored}, :tick, delay)}
-
-      {:ok, %{error: reason} = result} ->
-        {{:error, reason}, schedule(%{state | ignored: result.ignored}, :tick, state.interval)}
+    case Sweep.run(state.repo, skip_unschedulable: state.ignored, failed: state.failed) do
+      {:ok, result} ->
+        reply = if result.error, do: {:error, result.error}, else: {:ok, result.triggered}
+        state = %{state | ignored: result.ignored, failed: result.failed}
+        {reply, schedule(state, :tick, delay(result, state.interval))}
 
       {:error, reason} ->
         Logger.warning("Cron sweep failed: #{inspect(reason)}")
@@ -205,8 +212,17 @@ defmodule PgFlow.Cron.Scheduler do
 
   defp delay(%{next_due_at: nil}, interval), do: interval
 
-  defp delay(%{next_due_at: next, db_now: now}, interval) do
-    min(interval, max(0, DateTime.diff(next, now, :millisecond)) + jitter())
+  defp delay(%{next_due_at: next, db_now: now} = result, interval) do
+    idle? = result.triggered + result.initialized + result.skipped == 0
+
+    wait =
+      case max(0, DateTime.diff(next, now, :millisecond)) do
+        # Another session holds the due row, so give it time to finish.
+        0 when idle? -> @locked_row_delay
+        remaining -> remaining
+      end
+
+    min(interval, wait + jitter())
   end
 
   defp jitter, do: :rand.uniform(501) - 1

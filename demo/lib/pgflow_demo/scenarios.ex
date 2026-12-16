@@ -347,7 +347,7 @@ defmodule PgflowDemo.Scenarios do
             preset("Installed demo database", %{}, %{
               "upstream_release" => "0.17.2",
               "bundled_core_version" => 3,
-              "bundled_helpers_version" => 7,
+              "bundled_helpers_version" => 8,
               "schema_check" => "ok",
               "slug_audit_findings" => [],
               "worker_stamp" => PgFlow.Version.worker_stamp(),

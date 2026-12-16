@@ -108,7 +108,9 @@ if Code.ensure_loaded?(Phoenix.LiveView) do
       )
     end
 
-    defp subtitle(:disabled), do: "Recurring schedules are disabled"
+    defp subtitle(:disabled),
+      do: "Cron is disabled on this node. Existing pg_cron jobs may still run."
+
     defp subtitle(:elixir), do: "Scheduled recurring jobs · Elixir"
     defp subtitle(:pg_cron), do: "Scheduled recurring jobs · pg_cron"
     defp subtitle(nil), do: "Scheduled recurring jobs"
