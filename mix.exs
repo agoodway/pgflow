@@ -1,7 +1,7 @@
 defmodule PgFlow.MixProject do
   use Mix.Project
 
-  @version "0.8.0"
+  @version "0.9.0"
   @source_url "https://github.com/agoodway/pgflow"
   @public_docs ~w(
     README.md
