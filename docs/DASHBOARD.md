@@ -53,7 +53,7 @@ The dashboard's Runs page uses [LiveFilter](https://github.com/agoodway/livefilt
 # mix.exs
 def deps do
   [
-    {:pgflow, "~> 0.9.0"},
+    {:pgflow, "~> 0.10.0"},
     {:livefilter, "~> 0.3.0"}
   ]
 end
@@ -181,7 +181,13 @@ Schedule details and run history for a cron.
 The runs list shows status, progress, duration, and error previews. Search
 matches run IDs and prefixes, flow and step names, step and task errors, and
 run input and output. The **Started** filter defaults to Today. Change it to
-search older runs.
+search older runs. If you set only an end date, search covers the 24 hours
+before it.
+
+Payloads are matched as PostgreSQL's JSON text, where quotes, backslashes and
+newlines are escaped: search for `say \"hi\"` to find `say "hi"`. Search terms
+are part of the page URL, so they reach browser history and access logs. To keep
+them out of Phoenix's own logs, add `"search"` to `config :phoenix, :filter_parameters`.
 
 While a search is active, automatic updates pause. Press Enter to refresh
 the results or clear the search to resume live updates. If a query times out,
@@ -234,19 +240,29 @@ mix ecto.migrate
 ```
 
 `PgFlowDashboard.IndexMigration` uses EctoEvolver to track its own version on
-`pgflow.dashboard_indexes_version`. V01 covers the original dashboard indexes.
-V02 adds indexes for active task errors and substring searches on step and task
+`pgflow.dashboard_indexes_version`. V01 covers the original dashboard indexes that core and helpers don't already
+install. V02 adds indexes for active task errors and substring searches on step
 errors. Workers don't require these indexes, and the migration doesn't install
 the historical dashboard views.
 
-Keep earlier generated migrations in the same directory with their original
-filenames. The generator pins the target and rollback versions in a new Ecto
-wrapper. It recognizes `*_add_pgflow_dashboard_indexes.exs` as V01, so upgrading
-reuses existing indexes by name and rolling back V02 keeps the V01 indexes.
+Searches still scan task errors and run input and output, so keep the date range
+narrow. Task errors have no trigram index because it would slow down every retry
+of a failing task.
+
+Keep earlier generated migrations under the same directory. The generator reads
+their contents to pin the target and rollback versions in a new Ecto wrapper, and
+prints the rollback version. The original unversioned migration counts as V01, so
+upgrading reuses its indexes by name and rolling back V02 keeps them. If you
+squashed that migration, change the new wrapper to `down(version: 1)`.
+
+If you roll back the original migration as well, run
+`DROP VIEW pgflow.dashboard_indexes_version` before installing the indexes again.
+Otherwise V01 still counts as installed and its indexes are skipped.
 
 Run the wrapper separately from `mix pgflow.setup`'s transactional migration.
 It builds and drops indexes concurrently with the migration lock disabled, so
-run only one migrator at a time. V02 installs `pg_trgm` if needed. If your
+run only one migrator at a time. If a build is interrupted, run the migration
+again: it replaces the invalid index that PostgreSQL leaves behind. V02 installs `pg_trgm` if needed. If your
 migration role cannot install extensions, have a database administrator install
 `pg_trgm` first in a schema on the migration role's search path. Rolling back
 leaves the extension installed.

@@ -270,7 +270,7 @@ defmodule PgFlow.Queries.Helpers do
 
   @doc """
   Escapes PostgreSQL `LIKE`/`ILIKE` metacharacters (`\\`, `%`, `_`) so a search
-  term matches literally when paired with `ESCAPE '\\'`.
+  term matches literally. Relies on PostgreSQL's default escape character, `\\`.
   """
   @spec escape_like(String.t()) :: String.t()
   def escape_like(term) when is_binary(term) do

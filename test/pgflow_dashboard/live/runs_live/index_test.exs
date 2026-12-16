@@ -113,21 +113,20 @@ defmodule PgFlowDashboard.Live.RunsLive.IndexTest do
   end
 
   describe "render/1" do
+    test "shortens long error previews" do
+      run = summary("verbose_flow", "failed", String.duplicate("x", 5_000))
+      row = [run] |> render_runs() |> run_row(run)
+
+      assert row =~ String.duplicate("x", 100)
+      refute row =~ String.duplicate("x", 201)
+    end
+
     test "shows each error preview only on its own run" do
       failed = summary("billing_flow", "failed", "Card declined by gateway")
       retrying = summary("webhook_flow", "started", "Upstream 503 retrying")
       clean = summary("healthy_flow", "completed", nil)
 
-      html =
-        render_component(&Index.render/1,
-          base_path: "/pgflow",
-          time_zone: "UTC",
-          runs: [failed, retrying, clean],
-          pagination: Pagination.with_total(%Pagination{limit: 50, offset: 0}, 3),
-          search: "",
-          load_error: nil,
-          livefilter: %{id: "test-runs-filter", config: [], filters: [], context: %{}}
-        )
+      html = render_runs([failed, retrying, clean])
 
       for run <- [failed, retrying] do
         row = run_row(html, run)
@@ -140,6 +139,20 @@ defmodule PgFlowDashboard.Live.RunsLive.IndexTest do
       refute clean_row =~ failed.error_message
       refute clean_row =~ retrying.error_message
     end
+  end
+
+  defp render_runs(runs) do
+    render_component(&Index.render/1,
+      base_path: "/pgflow",
+      time_zone: "UTC",
+      runs: runs,
+      run_filters: [],
+      pagination: Pagination.with_total(%Pagination{limit: 50, offset: 0}, length(runs)),
+      search: "",
+      searching: false,
+      load_error: nil,
+      livefilter: %{id: "test-runs-filter", config: [], filters: [], context: %{}}
+    )
   end
 
   defp run_row(html, run) do

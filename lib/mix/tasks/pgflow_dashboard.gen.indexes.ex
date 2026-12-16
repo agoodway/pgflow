@@ -10,12 +10,12 @@ defmodule Mix.Tasks.PgflowDashboard.Gen.Indexes do
       mix ecto.migrate
 
   Use `--migrations-path` (or `-p`) to override `priv/repo/migrations`. Keep previous
-  wrappers in that directory: their filenames determine the rollback target.
+  wrappers in that directory: their contents determine the rollback target.
   The original unversioned dashboard index migration counts as V01.
 
   V01 adds status, progress and duration indexes. V02 adds the active task
-  error index and trigram indexes for step and task errors, installing
-  `pg_trgm` if necessary. Rollback leaves the shared extension installed.
+  error index and a trigram index for step errors, installing `pg_trgm` if
+  necessary. Rollback leaves the shared extension installed.
   """
 
   use Mix.Task
@@ -34,7 +34,7 @@ defmodule Mix.Tasks.PgflowDashboard.Gen.Indexes do
     dir = Keyword.get(opts, :migrations_path, "priv/repo/migrations")
     previous = previous_version(dir)
     target = IndexMigration.current_version()
-    version = target |> Integer.to_string() |> String.pad_leading(2, "0")
+    version = Helpers.padded_version("", target)
 
     if previous >= target do
       Mix.raise(
@@ -45,23 +45,48 @@ defmodule Mix.Tasks.PgflowDashboard.Gen.Indexes do
     Helpers.write_migration(
       args,
       "add_pgflow_dashboard_indexes_v#{version}",
-      &migration(&1, version, target, previous)
+      &migration(&1, version, target, previous),
+      &message(&1, previous)
     )
   end
 
+  # Reads migration contents, not filenames, so renamed or nested files still
+  # count. Searches the same tree as `Ecto.Migrator`.
   defp previous_version(dir) do
-    dir
-    |> Path.join("*_add_pgflow_dashboard_indexes*.exs")
+    [dir, "**", "*.exs"]
+    |> Path.join()
     |> Path.wildcard()
-    |> Enum.map(fn path ->
-      case Regex.run(~r/^\d+_add_pgflow_dashboard_indexes(?:_v(\d+))?\.exs$/, Path.basename(path)) do
-        [_, version] -> String.to_integer(version)
-        [_legacy] -> 1
-        nil -> 0
-      end
-    end)
+    |> Enum.map(&(&1 |> File.read!() |> index_version()))
     |> Enum.max(fn -> 0 end)
   end
+
+  defp index_version(source) do
+    case Regex.run(~r/PgFlowDashboard\.IndexMigration\.up\(version: (\d+)\)/, source) do
+      [_, version] -> String.to_integer(version)
+      nil -> if source =~ "idx_runs_flow_status_started", do: 1, else: 0
+    end
+  end
+
+  defp message(filepath, previous) do
+    """
+    Generated migration: #{filepath}
+
+    Rolling it back returns the dashboard indexes to V#{previous}#{rollback_note(previous)}
+
+    Run the migration with:
+        mix ecto.migrate
+    """
+  end
+
+  defp rollback_note(0) do
+    """
+     and drops all of them.
+    If an earlier migration, such as a squashed one, already created some of them,
+    change `down(version: 0)` to `down(version: 1)` before migrating.\
+    """
+  end
+
+  defp rollback_note(_previous), do: "."
 
   defp migration(app_module, version, target, previous) do
     """

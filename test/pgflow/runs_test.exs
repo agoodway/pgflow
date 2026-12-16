@@ -493,6 +493,20 @@ defmodule PgFlow.RunsTest do
       end
 
       assert {:ok, 1} = Runs.count(TestRepo, run_id_prefix: id)
+
+      # Without a start, the window is the 24 hours before the end.
+      for {ends_at, count} <- [{~U[2020-01-16 11:00:00Z], 1}, {~U[2020-01-16 13:00:00Z], 0}] do
+        assert {:ok, ^count} = Runs.count(TestRepo, search: "old issue", started_before: ends_at)
+      end
+    end
+
+    test "payload search matches JSON text, where quotes are escaped" do
+      create_flow("json_text_search")
+      add_step("json_text_search", "work")
+      start_flow_run("json_text_search", %{"note" => ~s(say "hi")})
+
+      assert {:ok, 0} = Runs.count(TestRepo, search: ~s(say "hi"))
+      assert {:ok, 1} = Runs.count(TestRepo, search: ~S(say \"hi\"))
     end
 
     test "unified search matches run IDs, run JSON, slugs and errors" do
@@ -626,6 +640,10 @@ defmodule PgFlow.RunsTest do
       assert by_id[failed_run] == "fatal step failure"
       assert by_id[retrying_run] == "retry attempt 1 timed out"
       assert Map.fetch!(by_id, retried_ok_run) == nil
+
+      assert {:ok, [%RunSummary{run_id: ^retried_ok_run, error_message: nil}]} =
+               Runs.list(TestRepo, error_contains: "stale retry error")
+
       assert Map.fetch!(by_id, skipped_cond_run) == nil
       assert by_id[skipped_handler_run] == "optional step crashed"
     end

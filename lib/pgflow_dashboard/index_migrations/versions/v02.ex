@@ -1,6 +1,6 @@
 defmodule PgFlowDashboard.IndexMigrations.Versions.V02 do
   @moduledoc """
-  Adds active task error lookups and trigram indexes for step and task errors.
+  Adds active task error lookups and a trigram index for step errors.
   """
 
   use EctoEvolver.Version,

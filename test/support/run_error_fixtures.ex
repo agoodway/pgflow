@@ -4,9 +4,13 @@ defmodule PgFlow.RunErrorFixtures do
   import Ecto.Query
   import PgFlow.IntegrationCase
 
-  alias PgFlow.Schema.{StepState, StepTask}
+  alias PgFlow.Schema.{Run, StepState, StepTask}
   alias PgFlow.TestRepo
 
+  @doc """
+  Creates runs with competing errors, each paired with its expected primary error.
+  """
+  @spec runs_with_errors() :: [{Ecto.UUID.t(), String.t() | nil}]
   def runs_with_errors do
     create_flow("error_order")
     add_step("error_order", "fanout", type: "map")
@@ -40,7 +44,31 @@ defmodule PgFlow.RunErrorFixtures do
     task(retry, 1, "started", earlier)
     task(retry, 2, "started", later)
 
+    tied_states = new_run()
+    fail(tied_states, "second", later)
+    fail(tied_states, "first", later)
+
+    tied_retries = new_run()
+    task(tied_retries, 1, "queued", nil)
+    task(tied_retries, 0, "queued", nil)
+
+    blank = new_run()
+    fail(blank, "first", later, " \n")
+    task(blank, 0, "failed", earlier)
+
+    completed = new_run()
+    task(completed, 0, "failed", earlier)
+
+    {1, _} =
+      TestRepo.update_all(from(r in Run, where: r.run_id == ^completed),
+        set: [status: "completed", completed_at: later, remaining_steps: 0]
+      )
+
     [
+      {tied_states, "failed first"},
+      {tied_retries, "queued 0"},
+      {blank, "failed 0"},
+      {completed, nil},
       {states, "failed third"},
       {skipped, "handler_failed second"},
       {tasks, "failed 2"},
@@ -50,8 +78,8 @@ defmodule PgFlow.RunErrorFixtures do
 
   defp new_run, do: start_flow_run("error_order", [1, 2, 3])
 
-  defp fail(id, slug, at) do
-    state(id, slug, status: "failed", failed_at: at, error_message: "failed #{slug}")
+  defp fail(id, slug, at, message \\ nil) do
+    state(id, slug, status: "failed", failed_at: at, error_message: message || "failed #{slug}")
   end
 
   defp skip(id, slug, reason, at) do

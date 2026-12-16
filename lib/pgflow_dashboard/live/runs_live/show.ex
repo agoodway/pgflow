@@ -6,7 +6,7 @@ if Code.ensure_loaded?(Phoenix.LiveView) do
 
     use Phoenix.LiveView
 
-    alias PgFlow.{Definitions, Runs, RunSummary}
+    alias PgFlow.{Definitions, Runs}
     alias PgFlow.Schema.StepTask
 
     alias PgFlowDashboard.Components.{
@@ -48,14 +48,9 @@ if Code.ensure_loaded?(Phoenix.LiveView) do
     @impl true
     def handle_params(%{"step" => step_slug}, _uri, socket) when is_binary(step_slug) do
       # Pre-select step from query parameter (e.g., from run history grid click)
-      {:ok, tasks} = Runs.list_step_tasks(socket.assigns.repo, socket.assigns.run_id, step_slug)
-
-      socket =
-        socket
-        |> assign(:selected_step, step_slug)
-        |> assign(:step_tasks, tasks)
-
-      {:noreply, socket}
+      if is_map_key(socket.assigns.step_state_map, step_slug),
+        do: {:noreply, select_step(socket, step_slug)},
+        else: {:noreply, socket}
     end
 
     @impl true
@@ -167,6 +162,9 @@ if Code.ensure_loaded?(Phoenix.LiveView) do
       step_slugs = Enum.map(socket.assigns.step_states, & &1.step_slug)
 
       case {socket.assigns.selected_step, step_slugs} do
+        {_selected, []} ->
+          socket
+
         {nil, [first | _]} when direction == :next ->
           select_step(socket, first)
 
@@ -206,20 +204,20 @@ if Code.ensure_loaded?(Phoenix.LiveView) do
     end
 
     defp load_run(%{assigns: %{repo: repo, run_id: id, selected_step: selected}} = socket) do
-      case Runs.get_with_states(repo, id) do
-        {:ok, run} ->
-          states = run.step_states
-          {:ok, tasks} = Runs.list_run_tasks(repo, id)
-
-          assign(socket,
-            run: summarize_run(repo, run, states, tasks),
-            step_states: states,
-            step_state_map: Map.new(states, &{&1.step_slug, &1.status}),
-            step_task_counts: step_task_counts_by_step(tasks),
-            step_tasks: Enum.filter(tasks, &(&1.step_slug == selected))
-          )
-
-        {:error, _} ->
+      # Read the run first: polling stops once it finishes, so its steps must not be older.
+      # `list_step_states/2` rejects a partial ID that the prefix filter would accept.
+      with {:ok, [run]} <- Runs.list(repo, run_id_prefix: id, limit: 1),
+           {:ok, states} <- Runs.list_step_states(repo, id),
+           {:ok, tasks} <- Runs.list_run_tasks(repo, id) do
+        assign(socket,
+          run: run,
+          step_states: states,
+          step_state_map: Map.new(states, &{&1.step_slug, &1.status}),
+          step_task_counts: step_task_counts_by_step(tasks),
+          step_tasks: Enum.filter(tasks, &(&1.step_slug == selected))
+        )
+      else
+        _not_found ->
           assign(socket,
             run: nil,
             step_states: [],
@@ -256,81 +254,6 @@ if Code.ensure_loaded?(Phoenix.LiveView) do
       end
     end
 
-    defp summarize_run(repo, run, states, tasks) do
-      total_steps = length(states)
-      completed_steps = Enum.count(states, &(&1.status == "completed"))
-      failed_steps = Enum.count(states, &(&1.status == "failed"))
-      skipped_steps = Enum.count(states, &(&1.status == "skipped"))
-      progress_steps = completed_steps + skipped_steps
-
-      RunSummary.new(%{
-        run_id: run.run_id,
-        flow_slug: run.flow_slug,
-        flow_type: definition_type(repo, run.flow_slug),
-        status: run.status,
-        input: run.input,
-        output: run.output,
-        started_at: run.started_at,
-        completed_at: run.completed_at,
-        duration_ms: duration_ms(run.started_at, run.completed_at || run.failed_at),
-        total_steps: total_steps,
-        completed_steps: completed_steps,
-        failed_steps: failed_steps,
-        skipped_steps: skipped_steps,
-        progress_percent: progress_percent(progress_steps, total_steps),
-        error_message: latest_state_error(states) || latest_task_error(run.status, tasks)
-      })
-    end
-
-    defp latest_state_error(states) do
-      states
-      |> Enum.filter(fn state ->
-        not is_nil(state.error_message) and
-          (state.status == "failed" or state.skip_reason == "handler_failed")
-      end)
-      |> Enum.min_by(
-        fn state ->
-          {if(state.status == "failed", do: 0, else: 1), desc_nulls_last_key(state.failed_at),
-           desc_nulls_last_key(state.skipped_at), state.step_slug}
-        end,
-        fn -> nil end
-      )
-      |> case do
-        nil -> nil
-        state -> state.error_message
-      end
-    end
-
-    defp latest_task_error("completed", _tasks), do: nil
-
-    defp latest_task_error(_status, tasks) do
-      tasks
-      |> Enum.filter(fn task ->
-        not is_nil(task.error_message) and task.status != "completed"
-      end)
-      |> Enum.min_by(
-        fn task ->
-          {if(task.status == "failed", do: 0, else: 1), desc_nulls_last_key(task.failed_at),
-           desc_nulls_last_key(task.started_at), task.step_slug, task.task_index}
-        end,
-        fn -> nil end
-      )
-      |> case do
-        nil -> nil
-        task -> task.error_message
-      end
-    end
-
-    defp desc_nulls_last_key(%DateTime{} = dt), do: {0, -DateTime.to_unix(dt, :microsecond)}
-    defp desc_nulls_last_key(_nil), do: {1, 0}
-
-    defp definition_type(repo, flow_slug) do
-      case Definitions.get_job(repo, flow_slug) do
-        {:ok, job} -> job.flow_type
-        {:error, :not_found} -> "flow"
-      end
-    end
-
     defp duration_ms(nil, _finished_at), do: Decimal.new(0)
 
     defp duration_ms(started_at, nil),
@@ -338,15 +261,6 @@ if Code.ensure_loaded?(Phoenix.LiveView) do
 
     defp duration_ms(started_at, finished_at),
       do: finished_at |> DateTime.diff(started_at, :millisecond) |> max(0) |> Decimal.new()
-
-    defp progress_percent(_finished_steps, 0), do: Decimal.new(0)
-
-    defp progress_percent(finished_steps, total_steps) do
-      finished_steps
-      |> Decimal.new()
-      |> Decimal.div(Decimal.new(total_steps))
-      |> Decimal.mult(Decimal.new(100))
-    end
 
     @impl true
     def render(assigns) do

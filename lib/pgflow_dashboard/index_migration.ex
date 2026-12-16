@@ -8,7 +8,8 @@ defmodule PgFlowDashboard.IndexMigration do
   PostgreSQL builds and drops these indexes concurrently.
 
   EctoEvolver tracks the version on the `pgflow.dashboard_indexes_version`
-  view. V01 covers the original dashboard indexes and V02 adds run search.
+  view. V01 covers the original dashboard indexes that core and helpers do not
+  already install, and V02 adds run search.
   """
 
   @dialyzer :no_match

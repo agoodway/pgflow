@@ -13,6 +13,9 @@ if Code.ensure_loaded?(Phoenix.LiveView) and Code.ensure_loaded?(LiveFilter) do
     alias PgFlowDashboard.Components.{Layouts, ProgressBar, StatusBadge, TypeBadge}
     alias PgFlowDashboard.Live.LiveHelpers
 
+    # Years outside this range can overflow a PostgreSQL timestamp.
+    @years 0..9999
+
     defp filter_config(socket) do
       [
         LiveFilter.select(:flow_type,
@@ -26,7 +29,7 @@ if Code.ensure_loaded?(Phoenix.LiveView) and Code.ensure_loaded?(LiveFilter) do
         ),
         LiveFilter.select(:flow_slug,
           label: "Queue",
-          options_fn: fn -> queue_options(socket.assigns) end,
+          options: queue_options(socket.assigns),
           icon: "hero-queue-list",
           default_visible: true
         ),
@@ -70,6 +73,7 @@ if Code.ensure_loaded?(Phoenix.LiveView) and Code.ensure_loaded?(LiveFilter) do
         socket
         |> assign(:page_title, "Runs")
         |> assign(:base_path, session["base_path"] || "/pgflow")
+        |> assign(runs: [], load_error: nil, searching: false)
         |> load_flows_and_jobs()
         |> LiveHelpers.subscribe_to_updates()
         |> LiveHelpers.schedule_refresh()
@@ -105,8 +109,14 @@ if Code.ensure_loaded?(Phoenix.LiveView) and Code.ensure_loaded?(LiveFilter) do
 
     @impl true
     def handle_event("search", %{"search" => term}, socket) when is_binary(term) do
-      params = Serializer.to_params(socket.assigns.livefilter.filters) |> Map.put("search", term)
-      patch_filters(socket, params)
+      if String.trim(term) == socket.assigns.search do
+        {:noreply, load_runs(socket)}
+      else
+        params =
+          Serializer.to_params(socket.assigns.livefilter.filters) |> Map.put("search", term)
+
+        patch_filters(socket, params)
+      end
     end
 
     def handle_event("clear_search", _, socket),
@@ -135,6 +145,17 @@ if Code.ensure_loaded?(Phoenix.LiveView) and Code.ensure_loaded?(LiveFilter) do
         do: {:noreply, refresh_runs(socket)}
 
     def handle_info(_, socket), do: {:noreply, socket}
+
+    @impl true
+    def handle_async(:load_runs, {:ok, loaded}, socket), do: {:noreply, assign(socket, loaded)}
+
+    # `load_runs/1` cancelled this search and already replaced it.
+    def handle_async(:load_runs, {:exit, {:shutdown, :cancel}}, socket), do: {:noreply, socket}
+
+    def handle_async(:load_runs, {:exit, _reason}, socket) do
+      failed = load_failed(socket.assigns.pagination, "The search failed. See the server logs.")
+      {:noreply, assign(socket, failed)}
+    end
 
     defp patch_filters(socket, params) do
       all_params =
@@ -165,30 +186,66 @@ if Code.ensure_loaded?(Phoenix.LiveView) and Code.ensure_loaded?(LiveFilter) do
       |> assign(:crons, crons)
     end
 
+    # Searches can be slow, so they wait for the socket and run outside the LiveView
+    # process. A newer load cancels the previous one along with its database query.
     defp load_runs(socket) do
-      %{repo: repo, pagination: page, config: config, run_filters: filters} = socket.assigns
-      opts = filters ++ [search: socket.assigns.search, timeout: config[:query_timeout] || 10_000]
+      %{repo: repo, pagination: page, config: config, run_filters: filters, search: search} =
+        socket.assigns
 
+      opts = filters ++ [search: search, timeout: config[:query_timeout] || 10_000]
+      socket = cancel_async(socket, :load_runs)
+
+      if search != "" do
+        # `start_async/3` does nothing until the socket is connected.
+        socket
+        |> assign(searching: true, load_error: nil)
+        |> start_async(:load_runs, fn -> fetch_runs(repo, opts, page) end)
+      else
+        assign(socket, fetch_runs(repo, opts, page))
+      end
+    end
+
+    defp fetch_runs(repo, opts, page) do
       {:ok, total} = Runs.count(repo, opts)
-      {:ok, runs} = Runs.list(repo, opts ++ [offset: page.offset, limit: page.limit])
-      assign(socket, runs: runs, pagination: Pagination.with_total(page, total), load_error: nil)
+      runs = list_page(repo, opts, page, total)
+
+      [
+        runs: runs,
+        pagination: Pagination.with_total(page, total),
+        load_error: nil,
+        searching: false
+      ]
     rescue
       DBConnection.ConnectionError ->
-        load_failed(socket)
+        load_timed_out(page)
 
       error in Postgrex.Error ->
         if match?(%{code: :query_canceled}, error.postgres),
-          do: load_failed(socket),
+          do: load_timed_out(page),
           else: reraise(error, __STACKTRACE__)
     end
 
-    defp load_failed(socket) do
-      assign(socket,
-        runs: [],
-        pagination: Pagination.with_total(socket.assigns.pagination, 0),
-        load_error:
-          "The runs query timed out or lost its connection. Narrow the date range or try again."
+    defp list_page(_repo, _opts, _page, 0), do: []
+
+    defp list_page(repo, opts, page, _total) do
+      {:ok, runs} = Runs.list(repo, opts ++ [offset: page.offset, limit: page.limit])
+      runs
+    end
+
+    defp load_timed_out(page) do
+      load_failed(
+        page,
+        "The runs query timed out or lost its connection. Narrow the date range or try again."
       )
+    end
+
+    defp load_failed(page, message) do
+      [
+        runs: [],
+        pagination: Pagination.with_total(page, 0),
+        load_error: message,
+        searching: false
+      ]
     end
 
     @doc """
@@ -238,14 +295,14 @@ if Code.ensure_loaded?(Phoenix.LiveView) and Code.ensure_loaded?(LiveFilter) do
 
     defp parse_datetime(value, bound) when is_binary(value) do
       case DateTime.from_iso8601(value) do
-        {:ok, datetime, _offset} -> {:ok, datetime}
-        {:error, _reason} -> parse_utc_date(value, bound)
+        {:ok, %DateTime{year: year} = datetime, _offset} when year in @years -> {:ok, datetime}
+        _invalid -> parse_utc_date(value, bound)
       end
     end
 
     defp parse_utc_date(value, bound) do
       case Date.from_iso8601(value) do
-        {:ok, date} ->
+        {:ok, %Date{year: year} = date} when year in @years ->
           {start_of_day, end_of_day} =
             date
             |> DateTime.new!(~T[00:00:00], "Etc/UTC")
@@ -253,19 +310,23 @@ if Code.ensure_loaded?(Phoenix.LiveView) and Code.ensure_loaded?(LiveFilter) do
 
           {:ok, if(bound == :start, do: start_of_day, else: end_of_day)}
 
-        {:error, _reason} ->
+        _invalid ->
           :error
       end
     end
 
     defp clean_params(params) do
-      params = Map.filter(params, fn {_key, value} -> is_binary(value) end)
+      params = Map.filter(params, fn {_key, value} -> text_param?(value) end)
 
       case String.trim(Map.get(params, "search", "")) do
         "" -> Map.delete(params, "search")
         term -> Map.put(params, "search", term)
       end
     end
+
+    # PostgreSQL text can hold neither invalid UTF-8 nor a NUL byte.
+    defp text_param?(value),
+      do: is_binary(value) and String.valid?(value) and not String.contains?(value, <<0>>)
 
     defp runs_path(base_path, params) do
       "#{base_path}/runs?#{URI.encode_query(clean_params(params))}"
@@ -316,6 +377,9 @@ if Code.ensure_loaded?(Phoenix.LiveView) and Code.ensure_loaded?(LiveFilter) do
           <LiveFilter.bar filter={@livefilter} />
           <p :if={@search != ""} class="mt-2 text-xs text-slate-500 dark:text-slate-400">
             Live updates paused. Press Enter to refresh search results.
+            <span :if={!@run_filters[:started_after]} id="runs-search-window">
+              Without a start date, search covers only the 24 hours before the end date.
+            </span>
           </p>
         </div>
 
@@ -323,7 +387,9 @@ if Code.ensure_loaded?(Phoenix.LiveView) and Code.ensure_loaded?(LiveFilter) do
         <div :if={!@load_error} class="bg-white dark:bg-slate-800 rounded-lg border border-slate-200 dark:border-slate-700 overflow-hidden">
           <div class="px-4 py-2 border-b border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800/50 flex items-center justify-between">
             <span class="text-sm text-slate-500 dark:text-slate-400">
-              Showing {length(@runs)} of {@pagination.total_count} runs
+              {if @searching,
+                do: "Searching…",
+                else: "Showing #{length(@runs)} of #{@pagination.total_count} runs"}
             </span>
           </div>
           <div class="overflow-x-auto">
@@ -339,9 +405,11 @@ if Code.ensure_loaded?(Phoenix.LiveView) and Code.ensure_loaded?(LiveFilter) do
                 </tr>
               </thead>
               <tbody class="divide-y divide-slate-200 dark:divide-slate-700">
-                <tr :if={@runs == []} id="runs-empty">
+                <tr :if={@runs == [] and !@searching} id="runs-empty">
                   <td colspan="6" class="px-4 py-8 text-center text-slate-500 dark:text-slate-400">
-                    No runs found
+                    {if @search == "",
+                      do: "No runs found",
+                      else: "No runs match this search in the selected Started range"}
                   </td>
                 </tr>
                 <tr
@@ -364,14 +432,14 @@ if Code.ensure_loaded?(Phoenix.LiveView) and Code.ensure_loaded?(LiveFilter) do
                     </div>
                     <p
                       :if={Map.get(run, :error_message)}
-                      title={run.error_message}
+                      title={PgFlow.Logger.truncate_error(run.error_message)}
                       class={[
                         "mt-1 max-w-xs lg:max-w-md truncate font-mono text-xs",
                         run.status == "failed" && "text-rose-600 dark:text-rose-400",
                         run.status != "failed" && "text-amber-700 dark:text-amber-400"
                       ]}
                     >
-                      {run.error_message}
+                      {PgFlow.Logger.truncate_error(run.error_message)}
                     </p>
                   </td>
                   <td class="px-4 py-3">
@@ -406,7 +474,10 @@ if Code.ensure_loaded?(Phoenix.LiveView) and Code.ensure_loaded?(LiveFilter) do
             </table>
           </div>
 
-          <div class="px-4 py-3 border-t border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800/50">
+          <div
+            :if={!@searching}
+            class="px-4 py-3 border-t border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800/50"
+          >
             <LiveFilter.paginator pagination={@pagination} />
           </div>
         </div>

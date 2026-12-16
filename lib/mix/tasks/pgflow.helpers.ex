@@ -79,6 +79,11 @@ defmodule Mix.Tasks.Pgflow.Helpers do
     |> Enum.map_join(&String.capitalize/1)
   end
 
+  @doc false
+  def padded_version(prefix, version) when is_integer(version) do
+    prefix <> String.pad_leading(Integer.to_string(version), 2, "0")
+  end
+
   @doc """
   Shared driver for the migration-generator mix tasks.
 

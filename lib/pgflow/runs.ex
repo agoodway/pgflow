@@ -64,8 +64,8 @@ defmodule PgFlow.Runs do
     * `:error_contains` - case-insensitive literal substring match across step and task errors
     * `:flow_slug_contains` - case-insensitive literal substring match on `flow_slug`
     * `:step_slug_contains` - case-insensitive literal substring match on step slugs
-    * `:payload_contains` - case-insensitive literal substring match across run input/output
-      and step/task outputs. Requires `:started_after` or `:time_range`.
+    * `:payload_contains` - case-insensitive substring match against the JSON text of run
+      input/output and step/task outputs. Requires `:started_after` or `:time_range`.
     * `:search` - unified free-text search across UUID prefix, `flow_slug`, step slugs,
       step/task error messages, and run input/output
     * `:cursor` / `:limit` - keyset pagination
@@ -77,7 +77,12 @@ defmodule PgFlow.Runs do
   returns `{:error, :missing_time_window}`. For `:flow_slug`,
   `:status`, and `:flow_type`, an empty list matches nothing and an empty
   exclusion list excludes nothing. Blank string values for text search options
-  are ignored.
+  are ignored. Error matching includes errors of retries that later succeeded, which
+  `error_message` on the summary leaves out.
+
+  Payload matching, including the payload part of `:search`, reads PostgreSQL's JSON
+  text. Quotes, backslashes and newlines appear there in escaped form, so write
+  `say \\"hi\\"` to find `say "hi"`.
   """
   @spec list(module(), keyword()) ::
           {:ok, [RunSummary.t()]} | {:error, :invalid_id | :missing_time_window}
@@ -600,6 +605,7 @@ defmodule PgFlow.Runs do
       where:
         state.run_id == parent_as(:run).run_id and
           not is_nil(state.error_message) and
+          fragment("? ~ '\\S'", state.error_message) and
           (state.status == "failed" or state.skip_reason == "handler_failed"),
       order_by: [
         asc: fragment("CASE WHEN ? = 'failed' THEN 0 ELSE 1 END", state.status),
@@ -618,6 +624,7 @@ defmodule PgFlow.Runs do
         parent_as(:run).status != "completed" and
           task.run_id == parent_as(:run).run_id and
           not is_nil(task.error_message) and
+          fragment("? ~ '\\S'", task.error_message) and
           task.status != "completed",
       order_by: [
         asc: fragment("CASE WHEN ? = 'failed' THEN 0 ELSE 1 END", task.status),
