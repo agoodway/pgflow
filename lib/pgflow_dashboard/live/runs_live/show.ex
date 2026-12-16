@@ -6,7 +6,7 @@ if Code.ensure_loaded?(Phoenix.LiveView) do
 
     use Phoenix.LiveView
 
-    alias PgFlow.{Definitions, Runs, RunSummary}
+    alias PgFlow.{Definitions, Runs}
     alias PgFlow.Schema.StepTask
 
     alias PgFlowDashboard.Components.{
@@ -30,9 +30,7 @@ if Code.ensure_loaded?(Phoenix.LiveView) do
         |> assign(:base_path, session["base_path"] || "/pgflow")
         |> assign(:run_id, run_id)
         |> assign(:selected_step, nil)
-        |> assign(:step_tasks, [])
         |> load_run()
-        |> load_step_states()
         |> load_flow_steps()
 
       if socket.assigns.run do
@@ -50,14 +48,9 @@ if Code.ensure_loaded?(Phoenix.LiveView) do
     @impl true
     def handle_params(%{"step" => step_slug}, _uri, socket) when is_binary(step_slug) do
       # Pre-select step from query parameter (e.g., from run history grid click)
-      {:ok, tasks} = Runs.list_step_tasks(socket.assigns.repo, socket.assigns.run_id, step_slug)
-
-      socket =
-        socket
-        |> assign(:selected_step, step_slug)
-        |> assign(:step_tasks, tasks)
-
-      {:noreply, socket}
+      if is_map_key(socket.assigns.step_state_map, step_slug),
+        do: {:noreply, select_step(socket, step_slug)},
+        else: {:noreply, socket}
     end
 
     @impl true
@@ -65,10 +58,7 @@ if Code.ensure_loaded?(Phoenix.LiveView) do
 
     @impl true
     def handle_info(:refresh, socket) do
-      socket =
-        socket
-        |> load_run()
-        |> load_step_states()
+      socket = load_run(socket)
 
       if socket.assigns.run && socket.assigns.run.status == "started" do
         {:noreply, LiveHelpers.schedule_refresh(socket)}
@@ -77,57 +67,18 @@ if Code.ensure_loaded?(Phoenix.LiveView) do
       end
     end
 
-    @impl true
-    def handle_info({:pgflow, _run_id, {:task_started, _}}, socket) do
-      {:noreply, load_step_states(socket)}
+    def handle_info({:pgflow, _run_id, {event, _}}, socket)
+        when event in [
+               :task_started,
+               :task_completed,
+               :task_failed,
+               :run_completed,
+               :run_failed,
+               :step_skipped
+             ] do
+      {:noreply, load_run(socket)}
     end
 
-    @impl true
-    def handle_info({:pgflow, _run_id, {:task_completed, _}}, socket) do
-      socket =
-        socket
-        |> load_run()
-        |> load_step_states()
-
-      {:noreply, socket}
-    end
-
-    @impl true
-    def handle_info({:pgflow, _run_id, {:task_failed, _}}, socket) do
-      socket =
-        socket
-        |> load_run()
-        |> load_step_states()
-
-      {:noreply, socket}
-    end
-
-    @impl true
-    def handle_info({:pgflow, _run_id, {:run_completed, _}}, socket) do
-      socket =
-        socket
-        |> load_run()
-        |> load_step_states()
-
-      {:noreply, socket}
-    end
-
-    @impl true
-    def handle_info({:pgflow, _run_id, {:run_failed, _}}, socket) do
-      socket =
-        socket
-        |> load_run()
-        |> load_step_states()
-
-      {:noreply, socket}
-    end
-
-    @impl true
-    def handle_info({:pgflow, _run_id, {:step_skipped, _}}, socket) do
-      {:noreply, load_step_states(socket)}
-    end
-
-    @impl true
     def handle_info(_, socket), do: {:noreply, socket}
 
     @impl true
@@ -211,6 +162,9 @@ if Code.ensure_loaded?(Phoenix.LiveView) do
       step_slugs = Enum.map(socket.assigns.step_states, & &1.step_slug)
 
       case {socket.assigns.selected_step, step_slugs} do
+        {_selected, []} ->
+          socket
+
         {nil, [first | _]} when direction == :next ->
           select_step(socket, first)
 
@@ -249,30 +203,29 @@ if Code.ensure_loaded?(Phoenix.LiveView) do
       end
     end
 
-    defp load_run(socket) do
-      case Runs.get(socket.assigns.repo, socket.assigns.run_id) do
-        {:ok, run} ->
-          {:ok, states} = Runs.list_step_states(socket.assigns.repo, socket.assigns.run_id)
-          assign(socket, :run, summarize_run(socket.assigns.repo, run, states))
-
-        {:error, _} ->
-          assign(socket, :run, nil)
+    defp load_run(%{assigns: %{repo: repo, run_id: id, selected_step: selected}} = socket) do
+      # Read the run first: polling stops once it finishes, so its steps must not be older.
+      # `list_step_states/2` rejects a partial ID that the prefix filter would accept.
+      with {:ok, [run]} <- Runs.list(repo, run_id_prefix: id, limit: 1),
+           {:ok, states} <- Runs.list_step_states(repo, id),
+           {:ok, tasks} <- Runs.list_run_tasks(repo, id) do
+        assign(socket,
+          run: run,
+          step_states: states,
+          step_state_map: Map.new(states, &{&1.step_slug, &1.status}),
+          step_task_counts: step_task_counts_by_step(tasks),
+          step_tasks: Enum.filter(tasks, &(&1.step_slug == selected))
+        )
+      else
+        _not_found ->
+          assign(socket,
+            run: nil,
+            step_states: [],
+            step_state_map: %{},
+            step_task_counts: %{},
+            step_tasks: []
+          )
       end
-    end
-
-    defp load_step_states(%{assigns: %{run: nil}} = socket) do
-      assign(socket, step_states: [], step_state_map: %{}, step_task_counts: %{})
-    end
-
-    defp load_step_states(socket) do
-      {:ok, states} = Runs.list_step_states(socket.assigns.repo, socket.assigns.run_id)
-      {:ok, tasks} = Runs.list_run_tasks(socket.assigns.repo, socket.assigns.run_id)
-      state_map = Map.new(states, fn s -> {s.step_slug, s.status} end)
-
-      socket
-      |> assign(:step_states, states)
-      |> assign(:step_state_map, state_map)
-      |> assign(:step_task_counts, step_task_counts_by_step(tasks))
     end
 
     defp step_task_counts_by_step(tasks) do
@@ -301,38 +254,6 @@ if Code.ensure_loaded?(Phoenix.LiveView) do
       end
     end
 
-    defp summarize_run(repo, run, states) do
-      total_steps = length(states)
-      completed_steps = Enum.count(states, &(&1.status == "completed"))
-      failed_steps = Enum.count(states, &(&1.status == "failed"))
-      skipped_steps = Enum.count(states, &(&1.status == "skipped"))
-      progress_steps = completed_steps + skipped_steps
-
-      RunSummary.new(%{
-        run_id: run.run_id,
-        flow_slug: run.flow_slug,
-        flow_type: definition_type(repo, run.flow_slug),
-        status: run.status,
-        input: run.input,
-        output: run.output,
-        started_at: run.started_at,
-        completed_at: run.completed_at,
-        duration_ms: duration_ms(run.started_at, run.completed_at || run.failed_at),
-        total_steps: total_steps,
-        completed_steps: completed_steps,
-        failed_steps: failed_steps,
-        skipped_steps: skipped_steps,
-        progress_percent: progress_percent(progress_steps, total_steps)
-      })
-    end
-
-    defp definition_type(repo, flow_slug) do
-      case Definitions.get_job(repo, flow_slug) do
-        {:ok, job} -> job.flow_type
-        {:error, :not_found} -> "flow"
-      end
-    end
-
     defp duration_ms(nil, _finished_at), do: Decimal.new(0)
 
     defp duration_ms(started_at, nil),
@@ -340,15 +261,6 @@ if Code.ensure_loaded?(Phoenix.LiveView) do
 
     defp duration_ms(started_at, finished_at),
       do: finished_at |> DateTime.diff(started_at, :millisecond) |> max(0) |> Decimal.new()
-
-    defp progress_percent(_finished_steps, 0), do: Decimal.new(0)
-
-    defp progress_percent(finished_steps, total_steps) do
-      finished_steps
-      |> Decimal.new()
-      |> Decimal.div(Decimal.new(total_steps))
-      |> Decimal.mult(Decimal.new(100))
-    end
 
     @impl true
     def render(assigns) do
@@ -369,6 +281,22 @@ if Code.ensure_loaded?(Phoenix.LiveView) do
                 <p class="mt-1 text-sm text-slate-500 dark:text-slate-400 font-mono">{@run.run_id}</p>
               </div>
             </div>
+          </div>
+
+          <div
+            :if={Map.get(@run, :error_message)}
+            id="run-error-banner"
+            role="alert"
+            class={[
+              "mb-6 rounded-lg border px-4 py-3 text-sm",
+              @run.status == "failed" &&
+                "border-rose-200 bg-rose-50 text-rose-800 dark:border-rose-800/60 dark:bg-rose-950/40 dark:text-rose-200",
+              @run.status != "failed" &&
+                "border-amber-200 bg-amber-50 text-amber-900 dark:border-amber-800/60 dark:bg-amber-950/40 dark:text-amber-200"
+            ]}
+          >
+            <p class="font-medium">Error</p>
+            <p class="mt-1 font-mono text-xs break-words">{@run.error_message}</p>
           </div>
 
           <!-- Progress and Timing -->

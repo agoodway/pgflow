@@ -5,7 +5,7 @@ defmodule PgFlow.RunSummary do
 
   alias PgFlow.Type.JSON
 
-  @fields [
+  @required_fields [
     :run_id,
     :flow_slug,
     :flow_type,
@@ -22,8 +22,8 @@ defmodule PgFlow.RunSummary do
     :progress_percent
   ]
 
-  @enforce_keys @fields
-  defstruct @fields
+  @enforce_keys @required_fields
+  defstruct @required_fields ++ [error_message: nil]
 
   @type t :: %__MODULE__{
           run_id: Ecto.UUID.t(),
@@ -39,7 +39,8 @@ defmodule PgFlow.RunSummary do
           completed_steps: non_neg_integer(),
           failed_steps: non_neg_integer(),
           skipped_steps: non_neg_integer(),
-          progress_percent: Decimal.t()
+          progress_percent: Decimal.t(),
+          error_message: String.t() | nil
         }
 
   @doc """

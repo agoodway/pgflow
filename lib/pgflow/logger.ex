@@ -553,11 +553,13 @@ defmodule PgFlow.Logger do
 
   defp short_id(id), do: to_string(id)
 
-  defp truncate_error(error) when byte_size(error) > 200 do
+  @doc false
+  @spec truncate_error(String.t()) :: String.t()
+  def truncate_error(error) when byte_size(error) > 200 do
     String.slice(error, 0, 197) <> "..."
   end
 
-  defp truncate_error(error), do: error
+  def truncate_error(error), do: error
 
   defp pluralize_task(1), do: "task"
   defp pluralize_task(_), do: "tasks"

@@ -49,7 +49,7 @@ Add `pgflow` to your dependencies in `mix.exs`:
 ```elixir
 def deps do
   [
-    {:pgflow, "~> 0.9.0"}
+    {:pgflow, "~> 0.10.0"}
   ]
 end
 ```
@@ -319,6 +319,7 @@ Run these once when adding pgflow to a project. Migrations are applied via `mix 
 | `mix pgflow.setup`                               | Wrapper migration: core schema + helpers                    |
 | `mix pgflow.setup --upgrade`                     | New forward-only wrapper for core/helpers version bumps       |
 | `mix pgflow.gen.helpers_migration`               | Migration: Elixir helpers standalone (setup bundles these)  |
+| `mix pgflow_dashboard.gen.indexes`               | Migration: optional dashboard and run search indexes        |
 | `mix pgflow.stamp`                               | Adopt an existing pgflow schema into EctoEvolver tracking   |
 
 ### Per-flow / per-job

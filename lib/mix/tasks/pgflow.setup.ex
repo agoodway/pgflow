@@ -235,19 +235,15 @@ defmodule Mix.Tasks.Pgflow.Setup do
   end
 
   defp upgrade_filename(timestamp) do
-    core = padded_version("v", PgFlow.Migration.current_version())
-    helpers = padded_version("v", PgFlow.HelpersMigration.current_version())
+    core = Helpers.padded_version("v", PgFlow.Migration.current_version())
+    helpers = Helpers.padded_version("v", PgFlow.HelpersMigration.current_version())
     "#{timestamp}_upgrade_pgflow_core_#{core}_helpers_#{helpers}.exs"
   end
 
   defp upgrade_module_name do
-    core = padded_version("V", PgFlow.Migration.current_version())
-    helpers = padded_version("V", PgFlow.HelpersMigration.current_version())
+    core = Helpers.padded_version("V", PgFlow.Migration.current_version())
+    helpers = Helpers.padded_version("V", PgFlow.HelpersMigration.current_version())
     "UpgradePgflowCore#{core}Helpers#{helpers}"
-  end
-
-  defp padded_version(prefix, version) when is_integer(version) do
-    prefix <> String.pad_leading(Integer.to_string(version), 2, "0")
   end
 
   defp setup_command(helpers?, dashboard?, upgrade?) do
