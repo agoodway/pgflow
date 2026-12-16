@@ -91,6 +91,7 @@ defmodule PgFlow.ConfigTest do
           max_poll_interval: 10_000,
           notify_fallback_interval: 60_000,
           notify_throttle_ms: 500,
+          notify_url: "postgres://user:pass@direct.example.com:5432/mydb",
           attach_default_logger: false
         )
 
@@ -105,6 +106,7 @@ defmodule PgFlow.ConfigTest do
       assert config[:max_poll_interval] == 10_000
       assert config[:notify_fallback_interval] == 60_000
       assert config[:notify_throttle_ms] == 500
+      assert config[:notify_url] == "postgres://user:pass@direct.example.com:5432/mydb"
       assert config[:attach_default_logger] == false
     end
   end
@@ -164,6 +166,12 @@ defmodule PgFlow.ConfigTest do
       assert config[:notify_throttle_ms] == 250
     end
 
+    test "applies default nil for :notify_url" do
+      config = Config.validate!(repo: ValidTestRepo)
+
+      assert config[:notify_url] == nil
+    end
+
     test "applies default for :attach_default_logger" do
       config = Config.validate!(repo: ValidTestRepo)
 
@@ -189,6 +197,7 @@ defmodule PgFlow.ConfigTest do
       assert config[:max_poll_interval] == 5_000
       assert config[:notify_fallback_interval] == 30_000
       assert config[:notify_throttle_ms] == 250
+      assert config[:notify_url] == nil
       assert config[:attach_default_logger] == false
     end
 
@@ -286,6 +295,16 @@ defmodule PgFlow.ConfigTest do
     test "raises when :notify_throttle_ms is negative" do
       assert_raise ArgumentError, ~r/invalid PgFlow configuration/, fn ->
         Config.validate!(repo: ValidTestRepo, notify_throttle_ms: -1)
+      end
+    end
+
+    test "raises when :notify_url is not a string or nil" do
+      assert_raise ArgumentError, ~r/invalid PgFlow configuration/, fn ->
+        Config.validate!(repo: ValidTestRepo, notify_url: 12_345)
+      end
+
+      assert_raise ArgumentError, ~r/invalid PgFlow configuration/, fn ->
+        Config.validate!(repo: ValidTestRepo, notify_url: :invalid)
       end
     end
 
@@ -455,6 +474,14 @@ defmodule PgFlow.ConfigTest do
       assert Keyword.has_key?(schema, :notify_throttle_ms)
       assert schema[:notify_throttle_ms][:default] == 250
       assert schema[:notify_throttle_ms][:type] == :non_neg_integer
+    end
+
+    test "schema includes :notify_url option with default" do
+      schema = Config.schema()
+
+      assert Keyword.has_key?(schema, :notify_url)
+      assert schema[:notify_url][:default] == nil
+      assert schema[:notify_url][:type] == {:or, [:string, nil]}
     end
 
     test "schema includes :attach_default_logger option with default" do

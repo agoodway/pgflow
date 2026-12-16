@@ -20,6 +20,7 @@ defmodule PgFlow.Config do
     * `:notify_throttle_ms` (optional) - Throttle interval for pgmq LISTEN/NOTIFY trigger. Default: `250`.
     * `:notify_trigger` (optional) - `:deferred` recreates pgmq's notify trigger `DEFERRABLE INITIALLY DEFERRED` when workers boot with `signal_strategy: :notify`; `:pgmq_default` keeps the immediate trigger pgmq creates. Default: `:deferred`.
     * `:notify_lock_timeout_ms` (optional) - Milliseconds the `:deferred` trigger install waits for the queue table lock before failing and retrying with backoff. Default: `2000`.
+    * `:notify_url` (optional) - Direct (unpooled) PostgreSQL URL for `PgFlow.Signal.Notify` (`LISTEN`) when `:repo` connects through a transaction-mode pooler (such as PgBouncer or Neon's `-pooler` endpoint). Must reach the same database as `:repo`. Use `?ssl=true` to enable TLS; `sslmode` is not supported. Default: `nil` (uses `:repo` config).
     * `:recovery_interval` (optional) - Milliseconds between stalled task recovery sweeps. Default: `15_000`.
     * `:stale_threshold` (optional) - Buffer in seconds added beyond a task's effective (step or flow) `opt_timeout` before it is considered stalled. Default: `60`.
     * `:attach_default_logger` (optional) - Whether to attach the default telemetry logger. Default: `false`.
@@ -130,6 +131,12 @@ defmodule PgFlow.Config do
       default: Pgmq.default_lock_timeout_ms(),
       doc:
         "Milliseconds the :deferred notify trigger install waits for the queue table lock before failing; FlowStarter retries with backoff"
+    ],
+    notify_url: [
+      type: {:or, [:string, nil]},
+      default: nil,
+      doc:
+        "Direct (unpooled) PostgreSQL URL for PgFlow.Signal.Notify when :repo uses a transaction-mode pooler (e.g. PgBouncer or Neon's -pooler endpoint)"
     ],
     recovery_interval: [
       type: :pos_integer,

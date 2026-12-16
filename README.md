@@ -49,7 +49,7 @@ Add `pgflow` to your dependencies in `mix.exs`:
 ```elixir
 def deps do
   [
-    {:pgflow, "~> 0.8.0"}
+    {:pgflow, "~> 0.9.0"}
   ]
 end
 ```
@@ -177,6 +177,15 @@ config :my_app, MyApp.PgFlow,
     MyApp.Flows.Import => [max_concurrency: 4, batch_size: 2]
   }
 ```
+
+If `:repo` connects through a transaction-mode pooler (such as PgBouncer or Neon's `-pooler` endpoint), `LISTEN` does not work reliably over the pooled connection, and workers fall back to their slow poll. Set `:notify_url` to the direct (unpooled) URL of the same database, and `PgFlow.Signal.Notify` listens there instead:
+
+```elixir
+# config/runtime.exs
+config :my_app, MyApp.PgFlow, notify_url: System.get_env("DATABASE_DIRECT_URL")
+```
+
+The listener inherits the repo's `:ssl`, `:ssl_opts`, `:socket_options` and `:parameters`. If the repo does not use TLS but the direct server needs it, add `?ssl=true` to the URL. Postgrex ignores `sslmode`, so PgFlow raises at boot when the URL sets `sslmode=require` and TLS is off.
 
 Per-worker `max_concurrency` and `batch_size` override the global defaults for specific flows or jobs. Keys must appear in `:flows` or `:jobs`; an entry applies to that module's worker whether `PgFlow.FlowStarter` or `PgFlow.start_worker/2` starts it. `PgFlow.start_worker/2` accepts the same options and takes precedence over `worker_options`; a module started only at runtime (not listed in `:flows` or `:jobs`) takes its overrides from that call.
 

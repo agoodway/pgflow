@@ -321,6 +321,11 @@ pgmq compatibility notes:
   Neon compute restarts empty it, and a queue without its row sends no NOTIFY
   with either trigger. `PgFlow.Signal.Notify` restores missing rows for the
   queues it listens on every 30 seconds, and every boot restores them too.
+- Transaction-mode connection poolers (such as PgBouncer or Neon's `-pooler`
+  endpoint) do not support session-level `LISTEN`. Set `:notify_url` to the
+  direct (unpooled) URL of the same database, and `PgFlow.Signal.Notify` opens
+  its `Postgrex.Notifications` connection there, keeping the repo's TLS
+  settings and `:socket_options`.
 - Partitioned queues never notify on pgmq releases before 1.13.1, with either
   trigger, because the listener derives the queue name from the partition's
   table name. pgflow creates queues with `pgmq.create` only.

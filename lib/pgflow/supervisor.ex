@@ -51,7 +51,9 @@ defmodule PgFlow.Supervisor do
   def init(config) do
     # Ensure config has all defaults applied, even if started directly
     # (e.g. {PgFlow.Supervisor, repo: MyRepo} without going through PgFlow.start_link)
-    config = Config.validate!(config)
+    # Only Signal.Notify needs :notify_url; keep its credentials out of the
+    # config every other child receives.
+    {notify_url, config} = config |> Config.validate!() |> Keyword.pop(:notify_url)
 
     repo = Keyword.fetch!(config, :repo)
     flows = Keyword.get(config, :flows, [])
@@ -69,7 +71,7 @@ defmodule PgFlow.Supervisor do
     children =
       List.flatten([
         {Task.Supervisor, name: @task_supervisor},
-        notify_child(signal_strategy, repo, notify_throttle_ms),
+        notify_child(signal_strategy, repo, notify_throttle_ms, notify_url),
         {WorkerSupervisor, config},
         {StalledTaskRecovery, config},
         {FlowStarter,
@@ -104,8 +106,8 @@ defmodule PgFlow.Supervisor do
     [{Scheduler, config}]
   end
 
-  defp notify_child(:notify, repo, throttle_ms),
-    do: [{Signal.Notify, [repo: repo, notify_throttle_ms: throttle_ms]}]
+  defp notify_child(:notify, repo, throttle_ms, notify_url),
+    do: [{Signal.Notify, [repo: repo, notify_throttle_ms: throttle_ms, notify_url: notify_url]}]
 
-  defp notify_child(_strategy, _repo, _throttle_ms), do: []
+  defp notify_child(_strategy, _repo, _throttle_ms, _notify_url), do: []
 end
