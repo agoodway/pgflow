@@ -77,7 +77,8 @@ Jobs compile to a single-step `PgFlow.Flow.Definition` with `flow_type: :job`. W
 
 ### Cron Scheduling
 
-Both flows and jobs support `cron:` for pg_cron scheduling:
+Both flows and jobs support `cron:`. Schedules run through pg_cron, or through
+`PgFlow.Cron.Scheduler` when pg_cron is unavailable:
 
 ```elixir
 @flow queue: :daily_report, cron: [schedule: "0 9 * * *", input: %{"type" => "daily"}]
@@ -95,7 +96,8 @@ PgFlow.Supervisor (rest_for_one)
 |   |-- Worker.Server (job: send_email)
 |   +-- ...
 |-- StalledTaskRecovery
-+-- FlowStarter (GenServer: registers flows/jobs, starts workers, retries transient failures)
+|-- FlowStarter (GenServer: registers flows/jobs, starts workers, retries transient failures)
++-- Cron.Scheduler (only when cron_backend is :auto or :elixir)
 ```
 
 `FlowStarter` is a GenServer child started after WorkerSupervisor is alive. It registers each flow/job module via `FlowRegistry`, starts a `Worker.Server` for each, and (when using `:notify` strategy) enables pgmq notifications and registers workers with `Signal.Notify`.
@@ -185,7 +187,7 @@ Worker              Signal.Notify          PostgreSQL
 
 **pgmq 1.8.0+ features:**
 - `pgmq.enable_notify_insert(queue_name, throttle_ms)` registers the queue's row in the UNLOGGED `pgmq.notify_insert_throttle` table and an `AFTER INSERT` constraint trigger on `pgmq.q_<queue>`. pgmq declares the trigger `DEFERRABLE` with no `INITIALLY` clause, so Postgres makes it `INITIALLY IMMEDIATE`: it runs at each insert.
-- Single `Postgrex.Notifications` connection shared across all queues with auto-reconnect. When `:repo` connects through a transaction-mode pooler (such as PgBouncer or Neon's `-pooler` endpoint), set `:notify_url` to a direct (unpooled) PostgreSQL URL; `Signal.Notify` overrides the repo's connection target from `:notify_url` while keeping the repo's TLS and socket settings (`:ssl`, `:ssl_opts`, `:socket_options`, `:socket_dir`, `:socket`, `:parameters`) and dropping pool/repo-only options (`:pool`, `:pool_size`, `:prepare`).
+- Single `Postgrex.Notifications` connection shared across all queues with auto-reconnect. When `:repo` connects through a transaction-mode pooler (such as PgBouncer or Neon's `-pooler` endpoint), set `:notify_url` to a direct (unpooled) PostgreSQL URL; `Signal.Notify` takes the whole connection target from `:notify_url`, including in place of a repo `:socket` or `:socket_dir`, and keeps the repo's `:ssl`, `:ssl_opts`, `:socket_options` and `:parameters`. A TLS `:server_name_indication` host name is not inherited, so Postgrex uses the `:notify_url` host.
 
 **Trigger deferred to commit:**
 

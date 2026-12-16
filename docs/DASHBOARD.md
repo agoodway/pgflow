@@ -53,7 +53,7 @@ The dashboard's Runs page uses [LiveFilter](https://github.com/agoodway/livefilt
 # mix.exs
 def deps do
   [
-    {:pgflow, "~> 0.7.2"},
+    {:pgflow, "~> 0.8.0"},
     {:livefilter, "~> 0.3.0"}
   ]
 end

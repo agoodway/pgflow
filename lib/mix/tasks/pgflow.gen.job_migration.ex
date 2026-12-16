@@ -11,11 +11,17 @@ defmodule Mix.Tasks.Pgflow.Gen.JobMigration do
 
       mix pgflow.gen.job_migration MyApp.Jobs.SendEmail
       mix pgflow.gen.job_migration MyApp.Jobs.SendEmail --migrations-path priv/repo/migrations
+      mix pgflow.gen.job_migration MyApp.Jobs.ScheduledJob --cron-backend elixir --cron-timezone America/New_York
 
   ## Options
 
     * `--migrations-path` - Path to the migrations directory.
       Defaults to `priv/repo/migrations`.
+    * `--cron-backend` - Cron scheduling backend to target (`auto`, `pg_cron`, or `elixir`).
+      Defaults to `auto`, emitting portable `SELECT pgflow.schedule_cron(...)` and
+      `SELECT pgflow.unschedule_cron(...)` statements.
+    * `--cron-timezone` - IANA timezone name passed to `pgflow.schedule_cron/5` when
+      `--cron-backend` is `auto` or `elixir`. Defaults to `Etc/UTC`.
 
   ## Generated SQL
 
@@ -23,6 +29,8 @@ defmodule Mix.Tasks.Pgflow.Gen.JobMigration do
   1. Create the flow record and PGMQ queue
   2. Add the step (slug defaults to the job queue name, or an explicit name from `perform :name do`)
   3. Mark the flow as `flow_type = 'job'`
+  4. For scheduled jobs, register/unschedule the cron entry via `pgflow.schedule_cron/5`
+     and `pgflow.unschedule_cron/2` by default (or `pg_cron` directly when `--cron-backend pg_cron` is set)
 
   Example generated migration:
 
@@ -56,13 +64,18 @@ defmodule Mix.Tasks.Pgflow.Gen.JobMigration do
 
   alias Mix.Tasks.Pgflow.Helpers
   alias PgFlow.Flow.Definition
+  alias PgFlow.FlowCompiler
   alias PgFlow.JobCompiler
 
   @impl Mix.Task
   def run(args) do
     {opts, args, _} =
       OptionParser.parse(args,
-        switches: [migrations_path: :string],
+        switches: [
+          migrations_path: :string,
+          cron_backend: :string,
+          cron_timezone: :string
+        ],
         aliases: [p: :migrations_path]
       )
 
@@ -87,6 +100,12 @@ defmodule Mix.Tasks.Pgflow.Gen.JobMigration do
   end
 
   defp generate_migration(module_string, opts) do
+    cron_opts =
+      case FlowCompiler.parse_cron_opts(opts) do
+        {:ok, cron_opts} -> cron_opts
+        {:error, message} -> Mix.raise(message)
+      end
+
     Mix.Task.run("compile", [])
 
     module = String.to_atom("Elixir.#{module_string}")
@@ -140,10 +159,11 @@ defmodule Mix.Tasks.Pgflow.Gen.JobMigration do
         """)
     end
 
-    sql_statements = JobCompiler.compile(definition)
+    sql_statements = JobCompiler.compile(definition, cron_opts)
 
     # Check if job has cron configured
     has_cron = JobCompiler.has_cron?(module)
+    cron_backend = Keyword.fetch!(cron_opts, :cron_backend)
 
     migrations_path = Keyword.get(opts, :migrations_path, "priv/repo/migrations")
     File.mkdir_p!(migrations_path)
@@ -154,7 +174,13 @@ defmodule Mix.Tasks.Pgflow.Gen.JobMigration do
     migration_module = "Compile#{Helpers.camelize(job_slug)}"
 
     migration_content =
-      generate_migration_content(migration_module, job_slug, sql_statements, has_cron)
+      generate_migration_content(
+        migration_module,
+        job_slug,
+        sql_statements,
+        has_cron,
+        cron_backend
+      )
 
     filename = "#{timestamp}_compile_#{job_slug}.exs"
     filepath = Path.join(migrations_path, filename)
@@ -177,9 +203,19 @@ defmodule Mix.Tasks.Pgflow.Gen.JobMigration do
     """)
   end
 
-  defp generate_migration_content(migration_module, job_slug, sql_statements, has_cron) do
+  defp generate_migration_content(
+         migration_module,
+         job_slug,
+         sql_statements,
+         has_cron,
+         cron_backend
+       ) do
     up_statements = format_execute_statements(sql_statements)
-    unschedule_sql = if has_cron, do: JobCompiler.cron_unschedule_sql(String.to_atom(job_slug))
+
+    unschedule_sql =
+      if has_cron,
+        do: JobCompiler.cron_unschedule_sql(String.to_atom(job_slug), cron_backend: cron_backend)
+
     down_statements = Helpers.build_down_statements(job_slug, has_cron, unschedule_sql)
 
     """

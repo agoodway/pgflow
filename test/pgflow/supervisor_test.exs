@@ -31,17 +31,18 @@ defmodule PgFlow.SupervisorTest do
       assert opts[:notify_url] == notify_url
     end
 
-    test "omits :notify_url from Signal.Notify when unset, nil, or empty string" do
-      for extra <- [[], [notify_url: nil], [notify_url: ""]] do
-        {:ok, {_flags, children}} =
-          PgFlow.Supervisor.init(
-            Keyword.merge([repo: SupervisorTestRepo, signal_strategy: :notify], extra)
-          )
+    test "does not pass :notify_url credentials to any other child" do
+      {:ok, {_flags, children}} =
+        PgFlow.Supervisor.init(
+          repo: SupervisorTestRepo,
+          signal_strategy: :notify,
+          notify_url: "postgres://direct_user:s3cret@direct.example.com:5432/mydb"
+        )
 
-        assert %{start: {Notify, :start_link, [opts]}} = find_notify_child(children)
-        assert opts[:repo] == SupervisorTestRepo
-        refute Keyword.has_key?(opts, :notify_url)
-      end
+      others = Enum.reject(children, &(&1.id == Notify))
+
+      assert others != []
+      refute inspect(others, limit: :infinity, printable_limit: :infinity) =~ "s3cret"
     end
 
     test "does not start Signal.Notify when signal_strategy is :polling even if :notify_url is set" do

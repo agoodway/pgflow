@@ -348,40 +348,149 @@ defmodule PgFlow.FlowCompilerTest do
   end
 
   describe "cron SQL generation" do
-    test "cron_schedule_sql/3 generates correct SQL" do
+    test "cron_schedule_sql/3 generates portable pgflow.schedule_cron SQL by default" do
       sql = FlowCompiler.cron_schedule_sql(:test_flow, "0 * * * *", %{})
 
-      assert sql =~ "cron.schedule"
-      assert sql =~ "'pgflow:test_flow'"
-      assert sql =~ "'0 * * * *'"
-      assert sql =~ "pgflow.start_flow('test_flow'"
+      assert sql ==
+               "SELECT pgflow.schedule_cron('test_flow', '0 * * * *', '{}'::jsonb, 'Etc/UTC', 'auto')"
     end
 
     test "cron_schedule_sql/3 includes input JSON" do
       sql = FlowCompiler.cron_schedule_sql(:test_flow, "*/5 * * * *", %{key: "value"})
 
-      assert sql =~ ~s('{"key":"value"}'::jsonb)
+      assert sql ==
+               "SELECT pgflow.schedule_cron('test_flow', '*/5 * * * *', '{\"key\":\"value\"}'::jsonb, 'Etc/UTC', 'auto')"
     end
 
-    test "cron_unschedule_sql/1 is absent-safe and scoped to schedules owned by the current user" do
+    test "cron_schedule_sql/4 supports cron_backend: :elixir and custom cron_timezone" do
+      sql =
+        FlowCompiler.cron_schedule_sql(
+          :test_flow,
+          "0 9 * * *",
+          %{env: "prod"},
+          cron_backend: :elixir,
+          cron_timezone: "America/New_York"
+        )
+
+      assert sql ==
+               "SELECT pgflow.schedule_cron('test_flow', '0 9 * * *', '{\"env\":\"prod\"}'::jsonb, 'America/New_York', 'elixir')"
+    end
+
+    test "cron_schedule_sql/4 supports explicit cron_backend: :pg_cron legacy SQL" do
+      sql =
+        FlowCompiler.cron_schedule_sql(
+          :test_flow,
+          "0 * * * *",
+          %{key: "value"},
+          cron_backend: :pg_cron
+        )
+
+      assert sql ==
+               "SELECT cron.schedule('pgflow:test_flow', '0 * * * *', $$SELECT pgflow.start_flow('test_flow', '{\"key\":\"value\"}'::jsonb)$$)"
+    end
+
+    test "literal dollar delimiters in input cannot end the pg_cron command" do
+      sql =
+        FlowCompiler.cron_schedule_sql(:test_flow, "@hourly", %{note: "it's $$"},
+          cron_backend: :pg_cron
+        )
+
+      assert sql =~ "'SELECT pgflow.start_flow(''test_flow'',"
+      assert sql =~ "it''''s $$"
+    end
+
+    test "cron_schedule_sql/4 escapes single quotes across slug, expression, input, and timezone" do
+      portable_sql =
+        FlowCompiler.cron_schedule_sql(
+          :"owner's_flow",
+          "0 * * * *",
+          %{note: "it's"},
+          cron_backend: :auto,
+          cron_timezone: "Etc/O'UTC"
+        )
+
+      assert portable_sql ==
+               "SELECT pgflow.schedule_cron('owner''s_flow', '0 * * * *', '{\"note\":\"it''s\"}'::jsonb, 'Etc/O''UTC', 'auto')"
+
+      pg_cron_sql =
+        FlowCompiler.cron_schedule_sql(
+          :"owner's_flow",
+          "0 * * * *",
+          %{note: "it's"},
+          cron_backend: :pg_cron
+        )
+
+      assert pg_cron_sql ==
+               "SELECT cron.schedule('pgflow:owner''s_flow', '0 * * * *', $$SELECT pgflow.start_flow('owner''s_flow', '{\"note\":\"it''s\"}'::jsonb)$$)"
+    end
+
+    test "cron_schedule_sql/4 validates cron_backend, cron_timezone, and unknown options" do
+      assert_raise ArgumentError, ~r/cron_backend must be one of/, fn ->
+        FlowCompiler.cron_schedule_sql(:test_flow, "0 * * * *", %{}, cron_backend: :invalid)
+      end
+
+      assert_raise ArgumentError, ~r/cron_timezone must be a non-empty string/, fn ->
+        FlowCompiler.cron_schedule_sql(:test_flow, "0 * * * *", %{}, cron_timezone: "")
+      end
+
+      assert_raise ArgumentError, ~r/cron_timezone must be a non-empty string/, fn ->
+        FlowCompiler.cron_schedule_sql(:test_flow, "0 * * * *", %{}, cron_timezone: "   ")
+      end
+
+      assert_raise ArgumentError, ~r/cron_timezone must be a non-empty string/, fn ->
+        FlowCompiler.cron_schedule_sql(:test_flow, "0 * * * *", %{}, cron_timezone: :utc)
+      end
+
+      assert_raise ArgumentError, ~r/unknown keys/, fn ->
+        FlowCompiler.cron_schedule_sql(:test_flow, "0 * * * *", %{}, backend: :elixir)
+      end
+    end
+
+    test "cron_unschedule_sql/1 generates portable pgflow.unschedule_cron SQL by default" do
       sql = FlowCompiler.cron_unschedule_sql(:test_flow)
+
+      assert sql == "SELECT pgflow.unschedule_cron('test_flow', 'auto')"
+    end
+
+    test "cron_unschedule_sql/2 supports cron_backend: :elixir" do
+      sql = FlowCompiler.cron_unschedule_sql(:test_flow, cron_backend: :elixir)
+
+      assert sql == "SELECT pgflow.unschedule_cron('test_flow', 'elixir')"
+    end
+
+    test "cron_unschedule_sql/2 supports explicit cron_backend: :pg_cron owner-scoped SQL" do
+      sql = FlowCompiler.cron_unschedule_sql(:test_flow, cron_backend: :pg_cron)
 
       assert sql ==
                "SELECT cron.unschedule(jobid) FROM cron.job WHERE jobname = 'pgflow:test_flow' AND username = CURRENT_USER"
     end
 
-    test "cron_unschedule_sql/1 escapes the generated cron job name" do
-      sql = FlowCompiler.cron_unschedule_sql(:"owner's_flow")
+    test "cron_unschedule_sql/2 escapes single quotes in the flow slug for all backends" do
+      assert FlowCompiler.cron_unschedule_sql(:"owner's_flow") ==
+               "SELECT pgflow.unschedule_cron('owner''s_flow', 'auto')"
 
-      assert sql ==
+      assert FlowCompiler.cron_unschedule_sql(:"owner's_flow", cron_backend: :elixir) ==
+               "SELECT pgflow.unschedule_cron('owner''s_flow', 'elixir')"
+
+      assert FlowCompiler.cron_unschedule_sql(:"owner's_flow", cron_backend: :pg_cron) ==
                "SELECT cron.unschedule(jobid) FROM cron.job WHERE jobname = 'pgflow:owner''s_flow' AND username = CURRENT_USER"
+    end
+
+    test "cron_unschedule_sql/2 validates cron_backend and unknown options" do
+      assert_raise ArgumentError, ~r/cron_backend must be one of/, fn ->
+        FlowCompiler.cron_unschedule_sql(:test_flow, cron_backend: :bogus)
+      end
+
+      assert_raise ArgumentError, ~r/unknown keys/, fn ->
+        FlowCompiler.cron_unschedule_sql(:test_flow, cron_timezone: "Etc/UTC")
+      end
     end
 
     test "has_cron?/1 returns false for module without cron" do
       refute FlowCompiler.has_cron?(SimpleFlow)
     end
 
-    test "compile/1 includes cron SQL for flow with cron option" do
+    test "compile/1 includes portable cron SQL for flow with cron option" do
       defmodule CronTestFlow do
         use PgFlow.Flow
 
@@ -399,10 +508,39 @@ defmodule PgFlow.FlowCompilerTest do
       assert length(sql_statements) == 3
 
       cron_sql = List.last(sql_statements)
-      assert cron_sql =~ "cron.schedule"
-      assert cron_sql =~ "'pgflow:cron_test_flow'"
-      assert cron_sql =~ "'0 * * * *'"
-      assert cron_sql =~ ~s("test":true)
+
+      assert cron_sql ==
+               "SELECT pgflow.schedule_cron('cron_test_flow', '0 * * * *', '{\"test\":true}'::jsonb, 'Etc/UTC', 'auto')"
+    end
+
+    test "compile/2 forwards cron_backend and cron_timezone options" do
+      defmodule CronBackendTestFlow do
+        use PgFlow.Flow
+
+        @flow slug: :cron_backend_test_flow, cron: [schedule: "0 9 * * *", input: %{mode: "full"}]
+
+        step :process do
+          fn input, _ctx -> input end
+        end
+      end
+
+      definition = CronBackendTestFlow.__pgflow_definition__()
+
+      elixir_sql =
+        definition
+        |> FlowCompiler.compile(cron_backend: :elixir, cron_timezone: "America/New_York")
+        |> List.last()
+
+      assert elixir_sql ==
+               "SELECT pgflow.schedule_cron('cron_backend_test_flow', '0 9 * * *', '{\"mode\":\"full\"}'::jsonb, 'America/New_York', 'elixir')"
+
+      pg_cron_sql =
+        definition
+        |> FlowCompiler.compile(cron_backend: :pg_cron)
+        |> List.last()
+
+      assert pg_cron_sql ==
+               "SELECT cron.schedule('pgflow:cron_backend_test_flow', '0 9 * * *', $$SELECT pgflow.start_flow('cron_backend_test_flow', '{\"mode\":\"full\"}'::jsonb)$$)"
     end
 
     test "compile/2 can omit cron SQL without changing definition SQL" do
@@ -421,6 +559,7 @@ defmodule PgFlow.FlowCompilerTest do
       assert [flow_sql, step_sql] = FlowCompiler.compile(definition, include_cron?: false)
       assert flow_sql =~ "pgflow.create_flow('cron_omitted_flow'"
       assert step_sql =~ "pgflow.add_step('cron_omitted_flow'"
+      refute Enum.any?([flow_sql, step_sql], &(&1 =~ "pgflow.schedule_cron"))
       refute Enum.any?([flow_sql, step_sql], &(&1 =~ "cron.schedule"))
     end
 
@@ -429,6 +568,22 @@ defmodule PgFlow.FlowCompilerTest do
 
       assert_raise ArgumentError, ~r/include_cron\? must be a boolean/, fn ->
         FlowCompiler.compile(definition, include_cron?: :sometimes)
+      end
+    end
+
+    test "compile/2 rejects invalid cron_backend and cron_timezone options" do
+      definition = SimpleFlow.__pgflow_definition__()
+
+      assert_raise ArgumentError, ~r/cron_backend must be one of/, fn ->
+        FlowCompiler.compile(definition, cron_backend: :bogus)
+      end
+
+      assert_raise ArgumentError, ~r/cron_timezone must be a non-empty string/, fn ->
+        FlowCompiler.compile(definition, cron_timezone: "")
+      end
+
+      assert_raise ArgumentError, ~r/cron_timezone must be a non-empty string/, fn ->
+        FlowCompiler.compile(definition, cron_timezone: "   ")
       end
     end
 
@@ -445,6 +600,7 @@ defmodule PgFlow.FlowCompilerTest do
       sql_statements = FlowCompiler.compile(definition)
 
       # No cron SQL should be present
+      refute Enum.any?(sql_statements, &(&1 =~ "pgflow.schedule_cron"))
       refute Enum.any?(sql_statements, &(&1 =~ "cron.schedule"))
     end
   end

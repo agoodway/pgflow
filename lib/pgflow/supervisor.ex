@@ -14,7 +14,9 @@ defmodule PgFlow.Supervisor do
       PgFlow.Supervisor
       ├── Task.Supervisor (PgFlow.TaskSupervisor)
       ├── PgFlow.WorkerSupervisor
-      └── PgFlow.Worker.StalledTaskRecovery
+      ├── PgFlow.Worker.StalledTaskRecovery
+      ├── PgFlow.FlowStarter
+      └── PgFlow.Cron.Scheduler (automatic or Elixir backend)
 
   """
 
@@ -22,6 +24,7 @@ defmodule PgFlow.Supervisor do
   require Logger
 
   alias PgFlow.{Config, FlowStarter, Telemetry, WorkerSupervisor}
+  alias PgFlow.Cron.{Backend, Scheduler}
   alias PgFlow.Queries.Pgmq
   alias PgFlow.Signal
   alias PgFlow.Worker.StalledTaskRecovery
@@ -48,7 +51,9 @@ defmodule PgFlow.Supervisor do
   def init(config) do
     # Ensure config has all defaults applied, even if started directly
     # (e.g. {PgFlow.Supervisor, repo: MyRepo} without going through PgFlow.start_link)
-    config = Config.validate!(config)
+    # Only Signal.Notify needs :notify_url; keep its credentials out of the
+    # config every other child receives.
+    {notify_url, config} = config |> Config.validate!() |> Keyword.pop(:notify_url)
 
     repo = Keyword.fetch!(config, :repo)
     flows = Keyword.get(config, :flows, [])
@@ -62,7 +67,6 @@ defmodule PgFlow.Supervisor do
 
     signal_strategy = Keyword.get(config, :signal_strategy, :polling)
     notify_throttle_ms = Keyword.get(config, :notify_throttle_ms, Pgmq.default_throttle_ms())
-    notify_url = Keyword.get(config, :notify_url)
 
     children =
       List.flatten([
@@ -77,7 +81,8 @@ defmodule PgFlow.Supervisor do
          signal_strategy: signal_strategy,
          notify_throttle_ms: notify_throttle_ms,
          notify_trigger: Keyword.fetch!(config, :notify_trigger),
-         notify_lock_timeout_ms: Keyword.fetch!(config, :notify_lock_timeout_ms)}
+         notify_lock_timeout_ms: Keyword.fetch!(config, :notify_lock_timeout_ms)},
+        cron_child(repo, config[:cron_backend], config)
       ])
 
     # Use :rest_for_one so if TaskSupervisor crashes, WorkerSupervisor
@@ -91,18 +96,18 @@ defmodule PgFlow.Supervisor do
 
   # Private Functions
 
-  defp notify_child(:notify, repo, throttle_ms, notify_url) do
-    opts =
-      [repo: repo, notify_throttle_ms: throttle_ms]
-      |> maybe_put_notify_url(notify_url)
-
-    [{Signal.Notify, opts}]
+  defp cron_child(repo, backend, _config) when backend in [:pg_cron, :disabled] do
+    Backend.put_cached(repo, backend)
+    []
   end
 
+  defp cron_child(repo, backend, config) do
+    if backend == :auto, do: Backend.clear_cached(repo), else: Backend.put_cached(repo, backend)
+    [{Scheduler, config}]
+  end
+
+  defp notify_child(:notify, repo, throttle_ms, notify_url),
+    do: [{Signal.Notify, [repo: repo, notify_throttle_ms: throttle_ms, notify_url: notify_url]}]
+
   defp notify_child(_strategy, _repo, _throttle_ms, _notify_url), do: []
-
-  defp maybe_put_notify_url(opts, url) when is_binary(url) and url != "",
-    do: Keyword.put(opts, :notify_url, url)
-
-  defp maybe_put_notify_url(opts, _url), do: opts
 end

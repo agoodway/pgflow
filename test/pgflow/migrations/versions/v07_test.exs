@@ -8,8 +8,8 @@ defmodule PgFlow.Migrations.Versions.V07Test do
   @down_path "priv/pgflow_helpers/sql/versions/v07/v07_down.sql"
   @statement_count 8
 
-  test "v07 is the current helpers version" do
-    assert PgFlow.HelpersMigration.current_version() == 7
+  test "v07 remains in the helpers migration chain" do
+    assert PgFlow.HelpersMigration.current_version() >= 7
   end
 
   test "verify_v03! accepts the recorded five-argument fragment" do

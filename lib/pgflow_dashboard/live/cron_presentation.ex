@@ -1,7 +1,7 @@
 defmodule PgFlowDashboard.Live.CronPresentation do
   @moduledoc false
 
-  alias Crontab.CronExpression.Parser, as: CronParser
+  alias PgFlow.Cron.Expression
   alias PgFlow.CronSummary
 
   @weekday_names %{
@@ -30,7 +30,7 @@ defmodule PgFlowDashboard.Live.CronPresentation do
   defp humanize_schedule(nil), do: nil
 
   defp humanize_schedule(expression) do
-    case CronParser.parse(expression) do
+    case Expression.parse(expression) do
       {:ok, cron_expression} -> format_human_schedule(cron_expression)
       _ -> nil
     end

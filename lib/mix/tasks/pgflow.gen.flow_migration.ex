@@ -8,17 +8,25 @@ defmodule Mix.Tasks.Pgflow.Gen.FlowMigration do
 
       mix pgflow.gen.flow_migration MyApp.Flows.ArticleFlow
       mix pgflow.gen.flow_migration MyApp.Flows.ArticleFlow --migrations-path priv/repo/migrations
+      mix pgflow.gen.flow_migration MyApp.Flows.ScheduledFlow --cron-backend elixir --cron-timezone America/New_York
 
   ## Options
 
     * `--migrations-path` - Path to the migrations directory.
       Defaults to `priv/repo/migrations`.
+    * `--cron-backend` - Cron scheduling backend to target (`auto`, `pg_cron`, or `elixir`).
+      Defaults to `auto`, emitting portable `SELECT pgflow.schedule_cron(...)` and
+      `SELECT pgflow.unschedule_cron(...)` statements.
+    * `--cron-timezone` - IANA timezone name passed to `pgflow.schedule_cron/5` when
+      `--cron-backend` is `auto` or `elixir`. Defaults to `Etc/UTC`.
 
   ## Generated SQL
 
   The migration executes SQL statements that:
   1. Create the flow record and PGMQ queue
   2. Add each step with its dependencies and configuration
+  3. For scheduled flows, register/unschedule the cron entry via `pgflow.schedule_cron/5`
+     and `pgflow.unschedule_cron/2` by default (or `pg_cron` directly when `--cron-backend pg_cron` is set)
 
   Example generated migration:
 
@@ -82,7 +90,11 @@ defmodule Mix.Tasks.Pgflow.Gen.FlowMigration do
     # Parse arguments
     {opts, args, _} =
       OptionParser.parse(args,
-        switches: [migrations_path: :string],
+        switches: [
+          migrations_path: :string,
+          cron_backend: :string,
+          cron_timezone: :string
+        ],
         aliases: [p: :migrations_path]
       )
 
@@ -108,6 +120,12 @@ defmodule Mix.Tasks.Pgflow.Gen.FlowMigration do
   end
 
   defp generate_migration(module_string, opts) do
+    cron_opts =
+      case FlowCompiler.parse_cron_opts(opts) do
+        {:ok, cron_opts} -> cron_opts
+        {:error, message} -> Mix.raise(message)
+      end
+
     # Ensure the application is loaded so we can access flow modules
     Mix.Task.run("compile", [])
 
@@ -159,10 +177,11 @@ defmodule Mix.Tasks.Pgflow.Gen.FlowMigration do
     end
 
     # Generate SQL statements
-    sql_statements = FlowCompiler.compile(definition)
+    sql_statements = FlowCompiler.compile(definition, cron_opts)
 
     # Check if flow has cron configured
     has_cron = FlowCompiler.has_cron?(module)
+    cron_backend = Keyword.fetch!(cron_opts, :cron_backend)
 
     # Determine migrations path
     migrations_path = Keyword.get(opts, :migrations_path, "priv/repo/migrations")
@@ -179,7 +198,13 @@ defmodule Mix.Tasks.Pgflow.Gen.FlowMigration do
 
     # Generate the migration content
     migration_content =
-      generate_migration_content(migration_module, flow_slug, sql_statements, has_cron)
+      generate_migration_content(
+        migration_module,
+        flow_slug,
+        sql_statements,
+        has_cron,
+        cron_backend
+      )
 
     # Write the migration file
     filename = "#{timestamp}_compile_#{flow_slug}.exs"
@@ -202,9 +227,20 @@ defmodule Mix.Tasks.Pgflow.Gen.FlowMigration do
     """)
   end
 
-  defp generate_migration_content(migration_module, flow_slug, sql_statements, has_cron) do
+  defp generate_migration_content(
+         migration_module,
+         flow_slug,
+         sql_statements,
+         has_cron,
+         cron_backend
+       ) do
     up_statements = format_execute_statements(sql_statements)
-    unschedule_sql = if has_cron, do: FlowCompiler.cron_unschedule_sql(String.to_atom(flow_slug))
+
+    unschedule_sql =
+      if has_cron,
+        do:
+          FlowCompiler.cron_unschedule_sql(String.to_atom(flow_slug), cron_backend: cron_backend)
+
     down_statements = Helpers.build_down_statements(flow_slug, has_cron, unschedule_sql)
 
     """

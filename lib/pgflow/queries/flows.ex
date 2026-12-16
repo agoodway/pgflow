@@ -81,7 +81,7 @@ defmodule PgFlow.Queries.Flows do
   defp execute_start_flow(repo, flow_slug, input) do
     sql = "SELECT * FROM pgflow.start_flow($1, $2::jsonb)"
 
-    case SQL.query(repo, sql, [flow_slug, input]) do
+    case repo.query(sql, [flow_slug, input]) do
       {:ok, %{rows: [row], columns: columns}} ->
         run = row_to_run(columns, row)
         {:ok, run.run_id, run}
@@ -222,7 +222,7 @@ defmodule PgFlow.Queries.Flows do
     ORDER BY step_states.skipped_at ASC NULLS LAST, steps.step_index ASC
     """
 
-    case SQL.query(repo, sql, [parse_uuid(run_id)]) do
+    case repo.query(sql, [parse_uuid(run_id)]) do
       {:ok, %{rows: rows}} ->
         {:ok, Enum.map(rows, fn [slug, reason] -> %{step_slug: slug, skip_reason: reason} end)}
 
@@ -907,7 +907,7 @@ defmodule PgFlow.Queries.Flows do
   def valid_slug?(repo, slug) do
     sql = "SELECT pgflow.is_valid_slug($1)"
 
-    case SQL.query(repo, sql, [slug]) do
+    case repo.query(sql, [slug]) do
       {:ok, %{rows: [[result]]}} -> {:ok, result}
       {:ok, %{rows: []}} -> {:ok, false}
       {:error, error} -> {:error, error}

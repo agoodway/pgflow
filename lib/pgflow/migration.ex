@@ -26,7 +26,6 @@ defmodule PgFlow.Migration do
   This migration assumes the following are already in place in the target DB:
 
     * `pgmq` schema and its functions (install via `mix pgflow.gen.pgmq_migration`)
-    * `pg_cron` extension registered (`CREATE EXTENSION pg_cron`)
     * Standard Postgres extensions: `citext`, `pg_trgm`, `pgcrypto`
 
   Ordering: the prerequisites above must be applied first (separate

@@ -39,13 +39,14 @@ duplicate setup or definition migrations on existing databases. The committed
 `upgrade_pgflow_upstream_alignment` wrapper advances core V02, helpers V05, and
 dashboard V04; `add_pgflow_helpers_v06` then adds stalled-task escalation and
 the `pgflow.step_progress` view. `upgrade_pgflow_core_v03_helpers_v07` moves an
-existing database to core V03 and helpers V07. Follow
-[the stop-and-drain guide](../docs/UPGRADING_UPSTREAM_2026_10.md) before that
-migration.
+existing database to core V03 and helpers V07, and `upgrade_pgflow_helpers_v08`
+adds the Elixir cron scheduler's table and functions. Follow
+[the stop-and-drain guide](../docs/UPGRADING_UPSTREAM_2026_10.md) before the
+V07 migration.
 
 On fresh databases, `mix ecto.migrate` replays the full chain. The earliest
 `setup_pgflow` migration calls a bare `up()`, so it installs the latest core and
-helpers versions, and the later pinned wrappers (V02, V05, V06, V03/V07) are
+helpers versions, and the later pinned wrappers (V02, V05, V06, V03/V07, V08) are
 then no-ops. On existing
 installations, Ecto runs only the pending migrations.
 
@@ -77,7 +78,7 @@ MIX_ENV=prod mix compile --warnings-as-errors
 ```
 
 Production refuses to boot unless its PgFlow dependency includes core V03 and
-helpers V07. The demo-only Docker context contains no parent checkout, so its
+helpers V08. The demo-only Docker context contains no parent checkout, so its
 image build cannot resolve the temporary path dependency. Include the parent
 checkout in that context or return to a Hex dependency after publication.
 

@@ -2,8 +2,8 @@
 
 This release aligns Elixir PgFlow with upstream pgflow 0.17.2 at git SHA
 `baa9e43f5f9122133deacbc3e8ffc80e284b4f50`. The shared database contract is
-core V03 and helpers V07. An Elixir 0.7.0 worker and a TypeScript 0.17.x
-worker can use one database in flow mode.
+core V03 and helpers V08. Workers from this release and TypeScript 0.17.x
+workers can use one database in flow mode.
 
 The September 2026 alignment (core V02, helpers V05/V06) is the previous
 release. Its procedure stays in
@@ -19,7 +19,7 @@ database that is already on that release to 0.17.2 is
 | `PgFlow.upstream_sha/0`                     | Pinned upstream git commit for the schema contract.                        |
 | `PgFlow.compatibility_report/0`             | Release `0.17.2`, that SHA, and bundled core/helpers integer floors.       |
 | `PgFlow.Migration.current_version/0`        | Bundled core EctoEvolver version (currently `3`).                          |
-| `PgFlow.HelpersMigration.current_version/0` | Bundled helpers EctoEvolver version (currently `7`).                       |
+| `PgFlow.HelpersMigration.current_version/0` | Bundled helpers EctoEvolver version (currently `8`).                       |
 
 Run `mix pgflow.check_schema` before deploying workers. It verifies signatures,
 queue constraints, helper record layout, and installed version floors.
@@ -60,6 +60,7 @@ These are intentional and recorded in the compatibility harness manifest:
 | `flows.flow_type` column + check                  | Distinguish jobs from multi-step flows in Elixir APIs.                                                                                                                                        |
 | `attempts_count` on `step_task_record`            | Real handler attempt count; preserved through claim.                                                                                                                                          |
 | `step_progress` view                              | Elixir-only read model. Upstream 0.17.2 has no such view.                                                                                                                                     |
+| `cron_schedules` table and cron functions | Helpers V08 adds durable Elixir schedules, `pg_cron_available()`, `schedule_cron/5` and `unschedule_cron/2`. Schedules survive local flow recompilation. |
 | Helper RPC functions                              | `register_worker`, `flow_exists`, `get_flow_input`, `get_step_output`, `escalate_permanently_stalled`, `delete_run`, queue-aware `recover_stalled_tasks`, filtered `prune_data_older_than/2`. |
 | `realtime` schema shim                            | No-op `realtime.send/4` on plain Postgres; Elixir broadcasts via Phoenix.PubSub. Never replaces a real Supabase `realtime.send`.                                                              |
 | Omitted `ensure_workers()` and `pgflow_telemetry` | They require Supabase `net.http_post`. Elixir registers workers via OTP.                                                                                                                      |
@@ -75,7 +76,7 @@ These are intentional and recorded in the compatibility harness manifest:
 | Run deletion             | Port-only `pgflow.delete_run(uuid)` (behind `PgFlow.Runs.delete/2`) locks the run, then every task row of the run, then deletes the exact live and archived messages and lifecycle rows. Claims and stalled-task recovery lock tasks before queue rows, so they wait instead of deadlocking. It cannot interrupt a running handler; there is no per-run cancel or fail API. |
 | Prune lock order         | `prune_data_older_than` locks eligible runs by `run_id`, then their task rows, before queue cleanup and deletes, matching `delete_run`. Signature, filters, and return shape are unchanged.                                                                                                                                                                                 |
 | External waits           | Not in this release. No signal store or manual tasks.                                                                                                                                                                                                                                                                                                                       |
-| Cron scheduling          | Elixir-only deployment operation via `pg_cron`; not invoked on every worker heartbeat.                                                                                                                                                                                                                                                                                      |
+| Cron scheduling          | Register explicitly via migration or API. The OTP scheduler runs fallback schedules when `pg_cron` is unavailable.                                                                                                                                                                                                                                                                                      |
 | SQL-owned archival       | Queue operations respect persisted `(queue_name, message_id)`; pruning uses task snapshots.                                                                                                                                                                                                                                                                                 |
 
 ## Runtime-only divergences
@@ -101,19 +102,20 @@ verification preserves those columns.
 
 ## Installation routes
 
-All paths converge on core V03 + helpers V07:
+All paths converge on core V03 + helpers V08:
 
 1. **Fresh install** — extensions → pgmq → `mix pgflow.setup` → `mix ecto.migrate`.
 2. **Existing V02 + helpers ≤V06** — stop-and-drain upgrade (see the October guide).
 3. **Core-only legacy** — core V03 is required first. Generate a new wrapper whose
    `up/0` calls the pinned core (`PgFlow.Migration.up(version: 3)`) and then
-   helpers (`PgFlow.HelpersMigration.up(version: 7)`). Do not rerun a stamped setup.
+   helpers (`PgFlow.HelpersMigration.up(version: 8)`). Do not rerun a stamped setup.
+4. **Core V03 + helpers V07** — run `mix pgflow.setup --upgrade` and `mix ecto.migrate` before updating workers. The generated upgrade is forward-only. A manual V08 downgrade drops Elixir schedules.
 
-### Consumer migration history (0.7.0 behavior change)
+### Consumer migration history (since 0.7.0)
 
 A bare `PgFlow.Migration.up()` tracks the newest bundled library version, and so
 does a bare `PgFlow.HelpersMigration.up()`. An old setup migration that calls
-them installs V03 and V07 when history is replayed from an empty database (CI,
+them installs V03 and V08 when history is replayed from an empty database (CI,
 new machines). Older flow-compile migrations with legacy slug literals then fail
 the V03 slug rules.
 
@@ -121,10 +123,10 @@ the V03 slug rules.
   (`up(version: N)`).
 - Fix slug literals in historical compile migrations.
 - Newly generated wrappers (`mix pgflow.setup`, `--upgrade`) are pinned to
-  `up(version: 3)` and `up(version: 7)`.
-- Do not pin helpers below 7 on core 3. Core V03 requires helpers V07, and
+  `up(version: 3)` and `up(version: 8)`.
+- Use helpers V08 for cron support. Core V03 already required helpers V07, and
   replaying helpers V05 alone re-creates the old four-argument `start_tasks`.
-- 0.7.0 workers refuse to boot (`{:schema_incompatible, ...}`) until the V03/V07
+- Workers built with helpers V08 refuse to boot (`{:schema_incompatible, ...}`) until the V03/V08
   wrapper has run, so migrate before rolling workers.
 
 Details are in [UPGRADING_UPSTREAM_2026_10.md](UPGRADING_UPSTREAM_2026_10.md).

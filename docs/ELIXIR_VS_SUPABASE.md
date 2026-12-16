@@ -322,10 +322,10 @@ pgmq compatibility notes:
   with either trigger. `PgFlow.Signal.Notify` restores missing rows for the
   queues it listens on every 30 seconds, and every boot restores them too.
 - Transaction-mode connection poolers (such as PgBouncer or Neon's `-pooler`
-  endpoint) do not support session-level `LISTEN`. Pass `:notify_url` pointing
-  at the direct (unpooled) PostgreSQL URL so `PgFlow.Signal.Notify` opens its
-  `Postgrex.Notifications` connection directly while inheriting the repo's TLS
-  and socket settings.
+  endpoint) do not support session-level `LISTEN`. Set `:notify_url` to the
+  direct (unpooled) URL of the same database, and `PgFlow.Signal.Notify` opens
+  its `Postgrex.Notifications` connection there, keeping the repo's TLS
+  settings and `:socket_options`.
 - Partitioned queues never notify on pgmq releases before 1.13.1, with either
   trigger, because the listener derives the queue name from the partition's
   table name. pgflow creates queues with `pgmq.create` only.
@@ -353,7 +353,7 @@ pgmq compatibility notes:
 | Per-worker concurrency      | Yes                       | Yes                             | `maxConcurrent` / `max_concurrency` + `worker_options`                                       |
 | Runtime worker scaling      | No                        | Yes                             | `PgFlow.scale_worker/2`, local node, resets on restart                                       |
 | Jobs DSL                    | No                        | Yes                             | `use PgFlow.Job` with `perform` block                                                        |
-| Cron scheduling             | No                        | Yes                             | `cron: [schedule: "@hourly"]` via pg_cron                                                    |
+| Cron scheduling             | No                        | Yes                             | `cron: [schedule: "@hourly"]` via pg_cron or the Elixir scheduler                            |
 | Dashboard                   | No                        | Yes                             | LiveView: flows, jobs, crons, runs, workers                                                  |
 | Sync flow execution         | Via client                | Yes                             | `PgFlow.Client.start_flow_sync/3`                                                            |
 | Telemetry events            | No                        | Yes                             | 12 events across flow/step/task/worker                                                       |

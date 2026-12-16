@@ -10,7 +10,7 @@ defmodule PgFlowTest do
       assert report.upstream_release == "0.17.2"
       assert report.upstream_sha == PgFlow.upstream_sha()
       assert report.bundled_core_version == 3
-      assert report.bundled_helpers_version == 7
+      assert report.bundled_helpers_version == 8
       assert report.core_version_string == PgFlow.core_version()
     end
   end

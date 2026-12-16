@@ -37,6 +37,11 @@ defmodule PgFlow.Telemetry do
   - `[:pgflow, :run, :completed]` — Flow run completed (emitted by worker after task cascades)
   - `[:pgflow, :run, :failed]` — Flow run failed (emitted by worker after task cascades)
 
+  ### Cron Lifecycle
+
+  - `[:pgflow, :cron, :triggered]` — Cron schedule triggered a flow run
+  - `[:pgflow, :cron, :error]` — Cron schedule failed to initialize or trigger
+
   ## Attaching Handlers
 
       :telemetry.attach_many(
@@ -84,7 +89,9 @@ defmodule PgFlow.Telemetry do
       [:pgflow, :step, :skipped],
       [:pgflow, :run, :started],
       [:pgflow, :run, :completed],
-      [:pgflow, :run, :failed]
+      [:pgflow, :run, :failed],
+      [:pgflow, :cron, :triggered],
+      [:pgflow, :cron, :error]
     ]
 
     :telemetry.attach_many(
@@ -248,6 +255,19 @@ defmodule PgFlow.Telemetry do
     duration_ms = System.convert_time_unit(measurements[:duration] || 0, :native, :millisecond)
     error = metadata[:error] || "Unknown error"
     PgLogger.run_failed(metadata.flow_slug, metadata.run_id, duration_ms, error)
+  end
+
+  # Cron lifecycle events
+  def handle_event([:pgflow, :cron, :triggered], _measurements, metadata, _config) do
+    Logger.debug(
+      "[Telemetry] Cron triggered flow #{metadata[:flow_slug]} (run_id=#{metadata[:run_id]})"
+    )
+  end
+
+  def handle_event([:pgflow, :cron, :error], _measurements, metadata, _config) do
+    Logger.warning(
+      "[Telemetry] Cron error for flow #{metadata[:flow_slug]}: #{inspect(metadata[:reason])}"
+    )
   end
 
   # Catch-all for any unhandled events

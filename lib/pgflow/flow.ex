@@ -40,7 +40,7 @@ defmodule PgFlow.Flow do
     * `:max_attempts` - maximum retry attempts for failed steps (default: 1)
     * `:base_delay` - base delay in seconds for exponential backoff (default: 1)
     * `:timeout` - step execution timeout in seconds (default: 30)
-    * `:cron` - (optional) schedule this flow via pg_cron with sub-options:
+    * `:cron` - (optional) declare a recurring schedule for this flow with sub-options:
       * `:schedule` - (required) cron schedule string (e.g., "@hourly", "0 9 * * *")
       * `:input` - (optional) static input map passed to each scheduled run
 

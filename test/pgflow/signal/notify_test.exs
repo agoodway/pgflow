@@ -16,6 +16,7 @@ defmodule PgFlow.Signal.NotifyTest do
   alias Ecto.Adapters.SQL.Sandbox
   alias PgFlow.Queries.Pgmq
   alias PgFlow.Signal.Notify
+  alias PgFlow.Test.UpstreamFixture
   alias PgFlow.TestRepo
 
   defmodule NotificationsProbe do
@@ -213,10 +214,18 @@ defmodule PgFlow.Signal.NotifyTest do
       if pgmq_notify_available?() do
         TestRepo.query!("SELECT pgmq.create($1::text)", ["notify_url_test_flow"])
 
-        cfg = TestRepo.config()
+        direct_url = UpstreamFixture.application_database_url()
 
-        direct_url =
-          "postgres://#{cfg[:username]}:#{cfg[:password]}@#{cfg[:hostname]}:#{cfg[:port]}/#{cfg[:database]}"
+        # New connections built from the repo config now fail; the running pool is
+        # unaffected. The test passes only if LISTEN connects through :notify_url.
+        original = Application.fetch_env!(:pgflow, TestRepo)
+        on_exit(fn -> Application.put_env(:pgflow, TestRepo, original) end)
+
+        Application.put_env(
+          :pgflow,
+          TestRepo,
+          Keyword.merge(original, port: 1, socket_dir: "/nonexistent")
+        )
 
         {:ok, pid} =
           Notify.start_link(repo: TestRepo, notify_url: direct_url, notify_throttle_ms: 0)

@@ -31,10 +31,12 @@ defmodule PgFlow.Signal.Notify do
   @registration_retry_base_ms 1_000
   @registration_retry_max_ms 30_000
   @default_throttle_reconcile_interval_ms 30_000
-  @target_keys [:hostname, :port, :database, :username, :password]
-  @transport_keys [:ssl, :ssl_opts, :socket_options, :socket_dir, :socket, :parameters]
-  @repo_connection_keys @target_keys ++ @transport_keys
-  @dropped_connection_keys [:pool, :pool_size, :prepare]
+  # Postgrex prefers :socket and :socket_dir over :hostname, so they are part of
+  # the target that :notify_url replaces.
+  @target_keys [:hostname, :port, :database, :username, :password, :socket_dir, :socket]
+  @transport_keys [:ssl, :ssl_opts, :socket_options, :parameters]
+  # Postgrex rejects or misreads many other URL query parameters as strings.
+  @url_keys [:ssl | @target_keys]
 
   @type worker_entry :: %{
           worker_pid: pid(),
@@ -62,7 +64,8 @@ defmodule PgFlow.Signal.Notify do
     * `:notify_url` - (optional) Direct (unpooled) PostgreSQL URL for the
       `Postgrex.Notifications` (`LISTEN`) connection when `:repo` connects
       through a transaction-mode pooler (such as PgBouncer or Neon's `-pooler`
-      endpoint). When `nil` or `""`, connects using `:repo`'s configuration.
+      endpoint). Must reach the same database as `:repo`. When `nil` or `""`,
+      connects using `:repo`'s configuration.
     * `:notify_throttle_ms` - (optional) Throttle interval for pgmq notifications (default: 250)
     * `:throttle_reconcile_interval_ms` - (optional) Milliseconds between
       checks that restore missing `pgmq.notify_insert_throttle` rows
@@ -399,41 +402,60 @@ defmodule PgFlow.Signal.Notify do
     end
   end
 
-  defp repo_to_connection_opts(repo, notify_url) do
-    config = repo.config()
+  defp repo_to_connection_opts(repo, notify_url)
+       when is_binary(notify_url) and notify_url != "" do
+    url_opts = parse_notify_url!(notify_url)
 
-    # Parse URL if present (common in production configs)
-    repo_url_opts = parse_optional_url(Keyword.get(config, :url))
-    direct_opts = Keyword.take(config, @repo_connection_keys)
-
-    # Direct repo config takes precedence over repo :url
-    base_opts = Keyword.merge(repo_url_opts, direct_opts)
-
-    opts =
-      case notify_url do
-        url when is_binary(url) and url != "" ->
-          notify_opts = parse_optional_url(url)
-
-          base_opts
-          |> Keyword.take(@transport_keys)
-          |> merge_notify_url_opts(notify_opts)
-
-        _ ->
-          base_opts
-      end
-
-    # Drop pool/repo-only opts — Postgrex.Notifications uses a single connection
-    Keyword.drop(opts, @dropped_connection_keys)
+    repo.config()
+    |> Keyword.take(@transport_keys)
+    |> drop_server_name()
+    |> merge_notify_url_opts(Keyword.take(url_opts, @url_keys))
+    |> ensure_sslmode_honored!(url_opts[:sslmode])
   end
 
-  defp parse_optional_url(url) when is_binary(url) and url != "",
-    do: Ecto.Repo.Supervisor.parse_url(url)
+  # `repo.config/0` already has the repo's `:url` parsed and merged in.
+  defp repo_to_connection_opts(repo, _notify_url),
+    do: Keyword.take(repo.config(), @target_keys ++ @transport_keys)
 
-  defp parse_optional_url(_), do: []
+  # Ecto's parser errors quote the whole URL, so replace them to keep the
+  # password out of boot failures and logs.
+  defp parse_notify_url!(url) do
+    case parse_url(url) do
+      {:ok, opts} ->
+        opts
+
+      :error ->
+        raise ArgumentError,
+              "invalid :notify_url, expected postgres://user:password@host:port/database " <>
+                "with special characters in the user and password percent-encoded"
+    end
+  end
+
+  defp parse_url(url) do
+    {:ok, Ecto.Repo.Supervisor.parse_url(url)}
+  rescue
+    _error in Ecto.InvalidURLError -> :error
+  end
+
+  # An explicit server name in the repo config names the pooler. Postgrex keeps
+  # an existing value, so drop it and let Postgrex use the :notify_url host.
+  # `:disable` is not a host name and stays.
+  defp drop_server_name(transport_opts) do
+    Enum.map(transport_opts, fn
+      {key, tls_opts} when key in [:ssl, :ssl_opts] and is_list(tls_opts) ->
+        {key, Enum.reject(tls_opts, &pinned_server_name?/1)}
+
+      opt ->
+        opt
+    end)
+  end
+
+  defp pinned_server_name?({:server_name_indication, name}), do: name != :disable
+  defp pinned_server_name?(_opt), do: false
 
   # Mirror Ecto.Repo.Supervisor: keep keyword-list :ssl options from repo config
-  # when the URL only specifies ssl=true, while still allowing ssl=false or
-  # other URL parameters to override.
+  # when the URL only specifies ssl=true, while still allowing ssl=false to
+  # override.
   defp merge_notify_url_opts(transport_opts, notify_opts) do
     notify_opts =
       if is_list(transport_opts[:ssl]) and notify_opts[:ssl] == true do
@@ -443,6 +465,18 @@ defmodule PgFlow.Signal.Notify do
       end
 
     Keyword.merge(transport_opts, notify_opts)
+  end
+
+  # Neither Ecto nor Postgrex reads `sslmode`, so without :ssl the connection
+  # would be unencrypted despite the URL asking for TLS.
+  defp ensure_sslmode_honored!(opts, sslmode) do
+    if sslmode in ["require", "verify-ca", "verify-full"] and opts[:ssl] in [nil, false] do
+      raise ArgumentError,
+            ":notify_url sets sslmode=#{sslmode}, which Postgrex ignores, and TLS is not " <>
+              "enabled. Add ssl=true to the URL or set :ssl in the repo config"
+    end
+
+    opts
   end
 
   defp verify_pgmq_version!(repo) do

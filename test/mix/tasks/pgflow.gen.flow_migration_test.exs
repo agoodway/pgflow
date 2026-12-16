@@ -238,7 +238,7 @@ defmodule Mix.Tasks.Pgflow.Gen.FlowMigrationTest do
       assert migration_content =~ ~s|SELECT pgmq.drop_queue('simple_flow')|
     end
 
-    test "generates an absent-safe owner-scoped cron down migration" do
+    test "generates portable cron up and down migration by default" do
       capture_io(fn ->
         GenFlow.run([
           "PgFlow.TestFlows.ScheduledFlow",
@@ -251,7 +251,93 @@ defmodule Mix.Tasks.Pgflow.Gen.FlowMigrationTest do
       migration_content = File.read!(Path.join(@test_migrations_path, migration_file))
 
       assert migration_content =~
+               "SELECT pgflow.schedule_cron('scheduled_flow', '0 * * * *', '{}'::jsonb, 'Etc/UTC', 'auto')"
+
+      assert migration_content =~ "SELECT pgflow.unschedule_cron('scheduled_flow', 'auto')"
+    end
+
+    test "generates raw pg_cron up and down migration when --cron-backend pg_cron is passed" do
+      capture_io(fn ->
+        GenFlow.run([
+          "PgFlow.TestFlows.ScheduledFlow",
+          "--migrations-path",
+          @test_migrations_path,
+          "--cron-backend",
+          "pg_cron"
+        ])
+      end)
+
+      [migration_file] = File.ls!(@test_migrations_path)
+      migration_content = File.read!(Path.join(@test_migrations_path, migration_file))
+
+      assert migration_content =~
+               "SELECT cron.schedule('pgflow:scheduled_flow', '0 * * * *', $$SELECT pgflow.start_flow('scheduled_flow', '{}'::jsonb)$$)"
+
+      assert migration_content =~
                "SELECT cron.unschedule(jobid) FROM cron.job WHERE jobname = 'pgflow:scheduled_flow' AND username = CURRENT_USER"
+    end
+
+    test "generates elixir cron migration with custom --cron-timezone" do
+      capture_io(fn ->
+        GenFlow.run([
+          "PgFlow.TestFlows.ScheduledFlow",
+          "--migrations-path",
+          @test_migrations_path,
+          "--cron-backend",
+          "elixir",
+          "--cron-timezone",
+          "America/New_York"
+        ])
+      end)
+
+      [migration_file] = File.ls!(@test_migrations_path)
+      migration_content = File.read!(Path.join(@test_migrations_path, migration_file))
+
+      assert migration_content =~
+               "SELECT pgflow.schedule_cron('scheduled_flow', '0 * * * *', '{}'::jsonb, 'America/New_York', 'elixir')"
+
+      assert migration_content =~ "SELECT pgflow.unschedule_cron('scheduled_flow', 'elixir')"
+      assert {:ok, _} = Code.string_to_quoted(migration_content)
+    end
+
+    test "raises Mix.Error for invalid --cron-backend value" do
+      assert_raise Mix.Error, ~r/Invalid --cron-backend value/, fn ->
+        capture_io(fn ->
+          GenFlow.run([
+            "PgFlow.TestFlows.ScheduledFlow",
+            "--migrations-path",
+            @test_migrations_path,
+            "--cron-backend",
+            "bogus"
+          ])
+        end)
+      end
+    end
+
+    test "raises Mix.Error for blank --cron-timezone value" do
+      assert_raise Mix.Error, ~r/Invalid --cron-timezone value/, fn ->
+        capture_io(fn ->
+          GenFlow.run([
+            "PgFlow.TestFlows.ScheduledFlow",
+            "--migrations-path",
+            @test_migrations_path,
+            "--cron-timezone",
+            ""
+          ])
+        end)
+      end
+
+      assert_raise Mix.Error, ~r/Invalid --cron-timezone value/, fn ->
+        capture_io(fn ->
+          GenFlow.run([
+            "PgFlow.TestFlows.ScheduledFlow",
+            "--migrations-path",
+            @test_migrations_path,
+            "--cron-timezone",
+            "   "
+          ])
+        end)
+      end
     end
   end
 

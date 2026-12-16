@@ -20,12 +20,15 @@ defmodule PgFlow.Config do
     * `:notify_throttle_ms` (optional) - Throttle interval for pgmq LISTEN/NOTIFY trigger. Default: `250`.
     * `:notify_trigger` (optional) - `:deferred` recreates pgmq's notify trigger `DEFERRABLE INITIALLY DEFERRED` when workers boot with `signal_strategy: :notify`; `:pgmq_default` keeps the immediate trigger pgmq creates. Default: `:deferred`.
     * `:notify_lock_timeout_ms` (optional) - Milliseconds the `:deferred` trigger install waits for the queue table lock before failing and retrying with backoff. Default: `2000`.
-    * `:notify_url` (optional) - Direct (unpooled) PostgreSQL URL for `PgFlow.Signal.Notify` (`LISTEN`) when `:repo` connects through a transaction-mode pooler (such as PgBouncer or Neon's `-pooler` endpoint). Default: `nil` (uses `:repo` config).
+    * `:notify_url` (optional) - Direct (unpooled) PostgreSQL URL for `PgFlow.Signal.Notify` (`LISTEN`) when `:repo` connects through a transaction-mode pooler (such as PgBouncer or Neon's `-pooler` endpoint). Must reach the same database as `:repo`. Use `?ssl=true` to enable TLS; `sslmode` is not supported. Default: `nil` (uses `:repo` config).
     * `:recovery_interval` (optional) - Milliseconds between stalled task recovery sweeps. Default: `15_000`.
     * `:stale_threshold` (optional) - Buffer in seconds added beyond a task's effective (step or flow) `opt_timeout` before it is considered stalled. Default: `60`.
     * `:attach_default_logger` (optional) - Whether to attach the default telemetry logger. Default: `false`.
     * `:pubsub` (optional) - Phoenix.PubSub module for broadcasting telemetry events to LiveViews. Default: `nil` (disabled).
     * `:worker_options` (optional) - Map of flow or job module to per-worker option keywords (`:max_concurrency`, `:batch_size`). Keys must be listed in `:flows` or `:jobs`; an entry applies whether `PgFlow.FlowStarter` or `PgFlow.start_worker/2` starts that module's worker, and `start_worker/2` options override it. Default: `%{}`.
+    * `:cron_backend` (optional) - Cron scheduler backend. `:auto` (use `pg_cron` when available, otherwise fall back to the Elixir OTP scheduler), `:pg_cron`, `:elixir`, or `:disabled`. Default: `:auto`.
+    * `:cron_poll_interval` (optional) - Maximum milliseconds between Elixir cron scheduler sweeps. Default: `15_000`. Max: `300_000` (5 minutes).
+    * `:cron_timezone` (optional) - Default IANA time zone name for `PgFlow.Definitions.schedule/4` on the Elixir backend (must be a non-empty string). Generated migrations use `--cron-timezone` instead. Default: `"Etc/UTC"`.
 
   ## Interval Constraints
 
@@ -33,6 +36,7 @@ defmodule PgFlow.Config do
     * `heartbeat_interval` must not exceed 20 seconds (20,000 ms)
     * `max_poll_interval` must not exceed 5 minutes (300,000 ms)
     * `notify_fallback_interval` must not exceed 10 minutes (600,000 ms)
+    * `cron_poll_interval` must not exceed 5 minutes (300,000 ms)
 
   ## Examples
 
@@ -53,6 +57,7 @@ defmodule PgFlow.Config do
   @max_poll_interval_limit 300_000
   @max_fallback_interval_limit 600_000
   @max_heartbeat_interval_limit 20_000
+  @max_cron_poll_interval_limit 300_000
 
   @schema [
     repo: [
@@ -161,6 +166,21 @@ defmodule PgFlow.Config do
       default: %{},
       doc:
         "Map of flow or job module to per-worker option keywords (:max_concurrency, :batch_size)"
+    ],
+    cron_backend: [
+      type: {:in, [:auto, :pg_cron, :elixir, :disabled]},
+      default: :auto,
+      doc: "Cron scheduler backend: :auto, :pg_cron, :elixir, or :disabled"
+    ],
+    cron_poll_interval: [
+      type: :pos_integer,
+      default: 15_000,
+      doc: "Maximum milliseconds between Elixir cron scheduler sweeps (maximum: 300000)"
+    ],
+    cron_timezone: [
+      type: :string,
+      default: "Etc/UTC",
+      doc: "Default IANA time zone name for cron schedules"
     ]
   ]
 
@@ -184,6 +204,7 @@ defmodule PgFlow.Config do
       {:ok, config} ->
         RepoValidator.validate_repo!(config[:repo])
         validate_intervals!(config)
+        validate_cron_timezone!(config)
         validate_queue_identity!(config)
         validate_worker_options!(config)
         config
@@ -205,6 +226,7 @@ defmodule PgFlow.Config do
     max_poll = config[:max_poll_interval]
     fallback = config[:notify_fallback_interval]
     heartbeat = config[:heartbeat_interval]
+    cron_poll = config[:cron_poll_interval]
 
     if heartbeat > @max_heartbeat_interval_limit do
       raise ArgumentError,
@@ -225,6 +247,20 @@ defmodule PgFlow.Config do
     if fallback > @max_fallback_interval_limit do
       raise ArgumentError,
             "notify_fallback_interval (#{fallback}ms) exceeds maximum allowed (#{@max_fallback_interval_limit}ms = 10 minutes)"
+    end
+
+    if cron_poll > @max_cron_poll_interval_limit do
+      raise ArgumentError,
+            "cron_poll_interval (#{cron_poll}ms) exceeds maximum allowed " <>
+              "(#{@max_cron_poll_interval_limit}ms = 5 minutes)"
+    end
+
+    :ok
+  end
+
+  defp validate_cron_timezone!(config) do
+    if String.trim(config[:cron_timezone]) == "" do
+      raise ArgumentError, "cron_timezone must be a non-empty string"
     end
 
     :ok

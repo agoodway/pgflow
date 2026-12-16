@@ -141,7 +141,7 @@ defmodule PgFlow.Upstream.HelpersV07UpgradeTest do
   end
 
   test "schema check passes fresh V07 and flags a pre-release V07 without delete_run" do
-    # The ordinary test database carries a fresh V07 install. The sandbox
+    # The ordinary test database carries a fresh helpers install. The sandbox
     # transaction undoes the drop that simulates a pre-release V07 database.
     :ok = Sandbox.checkout(PgFlow.TestRepo)
     on_exit(fn -> Sandbox.mode(PgFlow.TestRepo, :manual) end)
@@ -150,7 +150,7 @@ defmodule PgFlow.Upstream.HelpersV07UpgradeTest do
 
     PgFlow.TestRepo.query!("DROP FUNCTION pgflow.delete_run(uuid)")
 
-    assert helpers_version() == 7
+    assert helpers_version() == 8
     assert {:error, errors} = SchemaCheck.run(PgFlow.TestRepo)
 
     assert [message] = Enum.filter(errors, &String.contains?(&1, "pgflow.delete_run(uuid)"))
