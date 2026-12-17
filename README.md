@@ -414,6 +414,20 @@ transaction no longer blocks other producers (`notify_trigger: :pgmq_default`
 keeps pgmq's trigger). TypeScript workers and producers sharing those queues
 are unaffected. See [ELIXIR_VS_SUPABASE.md](docs/ELIXIR_VS_SUPABASE.md#queue-notifications).
 
+## AI agents
+
+The `pgflow` skill in the
+[GoodSkills](https://github.com/agoodway/GoodSkills/tree/main/skills/pgflow)
+repository teaches an AI agent how to install, configure, operate and debug
+PgFlow in Elixir/Phoenix, define flows and jobs, schedule recurring work, and
+set up the dashboard and LiveView tracking. Install it in the current project,
+or globally with `-g`:
+
+```bash
+npx skills add agoodway/GoodSkills --skill pgflow
+npx skills add agoodway/GoodSkills --skill pgflow -g
+```
+
 ## License
 
 MIT
